@@ -44,6 +44,7 @@ python scripts/run_grid_search.py --mode representative
 python scripts/run_deployment.py
 python scripts/run_baselines.py --epochs 20
 python scripts/run_qualitative_comparison.py --split test --pool-size 500 --n-group1 2 --n-group2 2 --n-group3 2
+python scripts/run_external_eval.py --dataset coco_val2017 --scope nano_peak
 python scripts/run_segmentation.py --enable
 ```
 

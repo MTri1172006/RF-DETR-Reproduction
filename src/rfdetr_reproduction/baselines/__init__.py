@@ -8,6 +8,8 @@ __all__ = [
     "evaluate_yolo_on_coco_split",
     "run_fair_baseline_comparison",
     "run_qualitative_sample_comparison",
+    "filter_coco_annotations_to_voc20",
+    "run_external_zeroshot_eval",
 ]
 
 
@@ -28,4 +30,8 @@ def __getattr__(name: str):
         from rfdetr_reproduction.baselines.qualitative import run_qualitative_sample_comparison
 
         return run_qualitative_sample_comparison
+    if name in ("filter_coco_annotations_to_voc20", "run_external_zeroshot_eval"):
+        from rfdetr_reproduction.baselines import external_eval
+
+        return getattr(external_eval, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
