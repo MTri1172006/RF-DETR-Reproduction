@@ -1,4 +1,17 @@
-"""Qualitative side-by-side sample comparison across improved RF-DETR-NAS and baseline models."""
+"""Qualitative side-by-side sample comparison using 3-step Performance-Gap Ranking.
+
+Workflow:
+  1. Pool Evaluation: run inference on a large test subset (e.g., 300-500 images or full test set)
+     for all available models and compute per-image metrics at both IoU=0.50 and IoU=0.75.
+  2. Advantage Score Ranking: score each image by PAB-NAS advantage over baselines:
+         Advantage_Score(i) = (F1_PAB(i) - max(F1_Uniform(i), F1_Sandwich(i)))
+                              + 0.1 * (FP_Uniform(i) - FP_PAB(i))
+     with secondary filters (gt_count >= 3, F1_PAB >= 0.85).
+  3. Technical Story Grouping: automatically select non-overlapping showcase samples into:
+     - Group 1 (Low False Positives): Uniform FP >= 3 while PAB-NAS FP == 0 & Precision == 1.0
+     - Group 2 (High Recall / AP_M, AP_L): Uniform/Sandwich FN >= 2 while PAB-NAS Recall == 1.0
+     - Group 3 (Localization @ IoU=0.75): PAB-NAS F1@0.75 == 1.0 while baselines drop at IoU=0.75
+"""
 
 from __future__ import annotations
 
@@ -10,6 +23,13 @@ import matplotlib
 import numpy as np
 import pandas as pd
 from PIL import Image
+
+try:
+    from tqdm import tqdm
+except ImportError:  # pragma: no cover
+
+    def tqdm(iterable, **_kwargs):
+        return iterable
 
 matplotlib.use("Agg")
 import matplotlib.patches as patches  # noqa: E402
@@ -29,6 +49,28 @@ if TYPE_CHECKING:
     from rfdetr_reproduction.nas.adapter import RFDETRNASAdapter
 
 logger = get_logger(__name__)
+
+MODEL_UNIFORM = "RF-DETR Uniform"
+MODEL_PAB = "RF-DETR PAB-NAS"
+MODEL_SANDWICH = "RF-DETR Sandwich NAS"
+
+STORY_GROUPS = {
+    "group1_low_fp": {
+        "title": "Group 1 — Low False Positives (Chống dự đoán dư thừa)",
+        "short": "G1: Low FP",
+        "eval_iou": 0.50,
+    },
+    "group2_high_recall": {
+        "title": "Group 2 — High Recall (Bắt trọn vật thể che khuất / trung–lớn)",
+        "short": "G2: High Recall",
+        "eval_iou": 0.50,
+    },
+    "group3_localization_iou75": {
+        "title": "Group 3 — Localization Accuracy @ IoU=0.75 (Khung bao ôm sát)",
+        "short": "G3: Loc @0.75",
+        "eval_iou": 0.75,
+    },
+}
 
 # High-contrast, colorblind-friendly palette for 20 Pascal VOC classes
 _CLASS_PALETTE = [
@@ -140,20 +182,13 @@ def evaluate_sample_detections(
     }
 
 
-def select_comparison_image_ids(
+def select_pool_image_ids(
     coco: COCO,
-    num_samples: int = 5,
-    selection_mode: str = "diverse",
+    pool_size: int = 500,
     seed: int = 42,
     explicit_image_ids: list[int] | None = None,
 ) -> list[int]:
-    """Choose representative VOC2007 images for qualitative model comparison.
-
-    Modes:
-      - ``diverse``: stratified mix of moderate, crowded, and small-object scenes.
-      - ``hard_small``: prioritize images with small objects (area < 48*48) and multiple instances.
-      - ``random``: deterministic random subset of images containing at least 1 GT box.
-    """
+    """Select the evaluation pool of image IDs (pool_size <= 0 selects the entire split)."""
     all_ids = sorted(coco.getImgIds())
     if explicit_image_ids:
         valid_set = set(all_ids)
@@ -162,78 +197,250 @@ def select_comparison_image_ids(
             raise ValueError(f"None of the requested image_ids exist in dataset: {explicit_image_ids}")
         return selected
 
-    if num_samples <= 0:
-        raise ValueError("num_samples must be positive.")
+    if pool_size <= 0 or pool_size >= len(all_ids):
+        return all_ids
 
     rng = random.Random(seed)
-    records = []
-    for img_id in all_ids:
-        anns = coco.loadAnns(coco.getAnnIds(imgIds=img_id))
-        valid_anns = [a for a in anns if a["bbox"][2] > 1.0 and a["bbox"][3] > 1.0]
-        if not valid_anns:
-            continue
-        areas = [float(a["bbox"][2] * a["bbox"][3]) for a in valid_anns]
-        n_objs = len(valid_anns)
-        n_classes = len({int(a["category_id"]) for a in valid_anns})
-        n_small = sum(1 for ar in areas if ar < (48.0 * 48.0))
-        records.append(
-            {
-                "img_id": img_id,
-                "n_objs": n_objs,
-                "n_classes": n_classes,
-                "n_small": n_small,
-                "min_area": min(areas),
-            }
+    sampled = list(all_ids)
+    rng.shuffle(sampled)
+    return sorted(sampled[:pool_size])
+
+
+def compute_pab_advantage_table(
+    per_image_df: pd.DataFrame,
+    pab_model: str = MODEL_PAB,
+    uniform_model: str = MODEL_UNIFORM,
+    sandwich_model: str = MODEL_SANDWICH,
+) -> pd.DataFrame:
+    """Pivot per-image metrics and compute PAB-NAS Advantage Score (Step 2).
+
+    Formula:
+        Advantage_Score(i) = (F1_PAB(i) - max(F1_Uniform(i), F1_Sandwich(i)))
+                             + 0.1 * (FP_Uniform(i) - FP_PAB(i))
+    """
+    if per_image_df.empty:
+        return pd.DataFrame()
+
+    models_present = set(per_image_df["model"].unique())
+    if pab_model not in models_present:
+        raise ValueError(
+            f"Target model {pab_model!r} not found in per_image_df models: {sorted(models_present)}"
         )
 
-    if not records:
-        return all_ids[:num_samples]
-
-    if selection_mode == "random":
-        pool = [r["img_id"] for r in records]
-        rng.shuffle(pool)
-        return pool[: min(num_samples, len(pool))]
-
-    if selection_mode == "hard_small":
-        ranked = sorted(
-            records,
-            key=lambda r: (r["n_small"], r["n_objs"], r["n_classes"], -r["min_area"]),
-            reverse=True,
-        )
-        top_pool = ranked[: max(num_samples * 5, 25)]
-        rng.shuffle(top_pool)
-        return [r["img_id"] for r in top_pool[: min(num_samples, len(top_pool))]]
-
-    if selection_mode == "diverse":
-        # Buckets: (1) crowded multi-class, (2) small-object scenes, (3) medium 2-4 objects
-        crowded = [r["img_id"] for r in records if r["n_objs"] >= 5 and r["n_classes"] >= 2]
-        small_obj = [r["img_id"] for r in records if r["n_small"] >= 2 and r["n_objs"] >= 3]
-        medium = [r["img_id"] for r in records if 2 <= r["n_objs"] <= 4 and r["n_classes"] >= 2]
-        fallback = [r["img_id"] for r in records]
-
-        for bucket in (crowded, small_obj, medium, fallback):
-            rng.shuffle(bucket)
-
-        chosen: list[int] = []
-        seen: set[int] = set()
-        buckets = [small_obj, crowded, medium, fallback]
-        b_idx = 0
-        while len(chosen) < min(num_samples, len(records)):
-            bucket = buckets[b_idx % len(buckets)]
-            b_idx += 1
-            while bucket and bucket[-1] in seen:
-                bucket.pop()
-            if bucket:
-                cid = bucket.pop()
-                seen.add(cid)
-                chosen.append(cid)
-            elif all(len(b) == 0 for b in buckets):
-                break
-        return chosen
-
-    raise ValueError(
-        f"Unsupported selection_mode={selection_mode!r}. Expected 'diverse', 'hard_small', or 'random'."
+    base_meta = (
+        per_image_df[["image_id", "file_name", "gt_count"]]
+        .drop_duplicates(subset=["image_id"])
+        .set_index("image_id")
     )
+
+    metric_cols = [
+        "pred_count",
+        "tp",
+        "fp",
+        "fn",
+        "precision",
+        "recall",
+        "f1",
+        "tp_75",
+        "fp_75",
+        "fn_75",
+        "precision_75",
+        "recall_75",
+        "f1_75",
+    ]
+    available_metrics = [c for c in metric_cols if c in per_image_df.columns]
+
+    alias_map = {
+        pab_model: "pab",
+        uniform_model: "uniform",
+        sandwich_model: "sandwich",
+    }
+
+    wide = base_meta.copy()
+    for m_name, alias in alias_map.items():
+        if m_name not in models_present:
+            continue
+        sub = per_image_df[per_image_df["model"] == m_name].set_index("image_id")[available_metrics]
+        sub.columns = [f"{alias}_{c}" for c in sub.columns]
+        wide = wide.join(sub, how="inner")
+
+    wide = wide.reset_index()
+
+    has_uniform = "uniform_f1" in wide.columns
+    has_sandwich = "sandwich_f1" in wide.columns
+
+    if has_uniform and has_sandwich:
+        wide["max_baseline_f1"] = np.maximum(wide["uniform_f1"], wide["sandwich_f1"])
+        wide["max_baseline_fn"] = np.maximum(wide["uniform_fn"], wide["sandwich_fn"])
+        if "uniform_f1_75" in wide.columns and "sandwich_f1_75" in wide.columns:
+            wide["max_baseline_f1_75"] = np.maximum(wide["uniform_f1_75"], wide["sandwich_f1_75"])
+    elif has_uniform:
+        wide["max_baseline_f1"] = wide["uniform_f1"]
+        wide["max_baseline_fn"] = wide["uniform_fn"]
+        if "uniform_f1_75" in wide.columns:
+            wide["max_baseline_f1_75"] = wide["uniform_f1_75"]
+    elif has_sandwich:
+        wide["max_baseline_f1"] = wide["sandwich_f1"]
+        wide["max_baseline_fn"] = wide["sandwich_fn"]
+        if "sandwich_f1_75" in wide.columns:
+            wide["max_baseline_f1_75"] = wide["sandwich_f1_75"]
+    else:
+        wide["max_baseline_f1"] = 0.0
+        wide["max_baseline_fn"] = 0
+        wide["max_baseline_f1_75"] = 0.0
+
+    fp_ref = wide["uniform_fp"] if has_uniform else (wide["sandwich_fp"] if has_sandwich else wide["pab_fp"])
+    wide["fp_reduction_vs_uniform"] = fp_ref - wide["pab_fp"]
+    wide["f1_gap"] = wide["pab_f1"] - wide["max_baseline_f1"]
+    wide["advantage_score"] = (wide["f1_gap"] + 0.1 * wide["fp_reduction_vs_uniform"]).round(4)
+
+    if "pab_f1_75" in wide.columns and "max_baseline_f1_75" in wide.columns:
+        wide["f1_75_gap"] = (wide["pab_f1_75"] - wide["max_baseline_f1_75"]).round(4)
+    else:
+        wide["f1_75_gap"] = 0.0
+
+    return wide.sort_values(
+        by=["advantage_score", "f1_gap", "fp_reduction_vs_uniform"],
+        ascending=False,
+    ).reset_index(drop=True)
+
+
+def _pick_from_tiers(
+    df: pd.DataFrame,
+    tiers: list[tuple[str, pd.Series, list[str]]],
+    count: int,
+    used_ids: set[int],
+    group_key: str,
+) -> list[dict[str, Any]]:
+    """Select up to `count` unique image rows by trying strict-to-relaxed filter tiers in order."""
+    picked: list[dict[str, Any]] = []
+    if count <= 0 or df.empty:
+        return picked
+
+    for tier_name, mask, sort_cols in tiers:
+        if len(picked) >= count:
+            break
+        cand = df[mask & (~df["image_id"].isin(used_ids))].copy()
+        if cand.empty:
+            continue
+        valid_sort = [c for c in sort_cols if c in cand.columns]
+        if valid_sort:
+            cand = cand.sort_values(by=valid_sort, ascending=False)
+        for _, row in cand.iterrows():
+            if len(picked) >= count:
+                break
+            img_id = int(row["image_id"])
+            used_ids.add(img_id)
+            rec = row.to_dict()
+            rec["story_group"] = group_key
+            rec["story_title"] = STORY_GROUPS[group_key]["title"]
+            rec["match_tier"] = tier_name
+            picked.append(rec)
+    return picked
+
+
+def select_story_group_samples(
+    ranking_df: pd.DataFrame,
+    n_group1: int = 2,
+    n_group2: int = 2,
+    n_group3: int = 2,
+    min_gt_count: int = 3,
+    min_pab_f1: float = 0.85,
+) -> pd.DataFrame:
+    """Step 3: Select non-overlapping showcase samples grouped by technical story.
+
+    Groups:
+      - Group 1 (Low FP): Uniform fp >= 3, PAB-NAS fp == 0 & precision == 1.0
+      - Group 2 (High Recall): Uniform or Sandwich fn >= 2, PAB-NAS recall == 1.0
+      - Group 3 (Localization @ IoU=0.75): PAB-NAS f1_75 == 1.0 while baselines drop (< 1.0)
+    """
+    if ranking_df.empty:
+        return pd.DataFrame()
+
+    df = ranking_df.copy()
+    used_ids: set[int] = set()
+
+    has_uniform = "uniform_fp" in df.columns
+    uniform_fp = df["uniform_fp"] if has_uniform else df["pab_fp"]
+    base_gt_ok = df["gt_count"] >= min_gt_count
+    base_pab_ok = df["pab_f1"] >= min_pab_f1
+
+    # --- Group 1: Low False Positives ---
+    g1_tiers = [
+        (
+            "strict",
+            base_gt_ok & base_pab_ok & (uniform_fp >= 3) & (df["pab_fp"] == 0) & (df["pab_precision"] >= 0.9999),
+            ["advantage_score", "fp_reduction_vs_uniform", "gt_count"],
+        ),
+        (
+            "relaxed_fp2",
+            base_gt_ok & base_pab_ok & (uniform_fp >= 2) & (df["pab_fp"] == 0),
+            ["advantage_score", "fp_reduction_vs_uniform", "gt_count"],
+        ),
+        (
+            "relaxed_positive_fp_gap",
+            base_gt_ok & (df["fp_reduction_vs_uniform"] >= 1) & (df["pab_f1"] >= 0.75),
+            ["fp_reduction_vs_uniform", "advantage_score", "gt_count"],
+        ),
+        (
+            "fallback",
+            pd.Series(True, index=df.index),
+            ["fp_reduction_vs_uniform", "advantage_score"],
+        ),
+    ]
+    g1_rows = _pick_from_tiers(df, g1_tiers, n_group1, used_ids, "group1_low_fp")
+
+    # --- Group 2: High Recall ---
+    g2_tiers = [
+        (
+            "strict",
+            base_gt_ok & base_pab_ok & (df["max_baseline_fn"] >= 2) & (df["pab_recall"] >= 0.9999),
+            ["advantage_score", "max_baseline_fn", "gt_count"],
+        ),
+        (
+            "relaxed_fn1",
+            base_gt_ok & base_pab_ok & (df["max_baseline_fn"] >= 1) & (df["pab_recall"] >= 0.95),
+            ["advantage_score", "max_baseline_fn", "gt_count"],
+        ),
+        (
+            "relaxed_recall_gap",
+            base_gt_ok & (df["pab_fn"] < df["max_baseline_fn"]) & (df["pab_f1"] >= 0.75),
+            ["max_baseline_fn", "advantage_score", "gt_count"],
+        ),
+        (
+            "fallback",
+            pd.Series(True, index=df.index),
+            ["max_baseline_fn", "advantage_score"],
+        ),
+    ]
+    g2_rows = _pick_from_tiers(df, g2_tiers, n_group2, used_ids, "group2_high_recall")
+
+    # --- Group 3: Localization Accuracy @ IoU=0.75 ---
+    g3_tiers = [
+        (
+            "strict_iou75",
+            base_gt_ok & (df["pab_f1_75"] >= 0.9999) & (df["max_baseline_f1_75"] < 0.9999),
+            ["f1_75_gap", "advantage_score", "gt_count"],
+        ),
+        (
+            "relaxed_iou75_high",
+            base_gt_ok & (df["pab_f1_75"] >= min_pab_f1) & (df["f1_75_gap"] > 0.05),
+            ["f1_75_gap", "pab_f1_75", "advantage_score"],
+        ),
+        (
+            "relaxed_iou75_any_gt",
+            (df["pab_f1_75"] >= 0.85) & (df["f1_75_gap"] > 0.0),
+            ["f1_75_gap", "pab_f1_75", "advantage_score"],
+        ),
+        (
+            "fallback",
+            pd.Series(True, index=df.index),
+            ["f1_75_gap", "advantage_score"],
+        ),
+    ]
+    g3_rows = _pick_from_tiers(df, g3_tiers, n_group3, used_ids, "group3_localization_iou75")
+
+    return pd.DataFrame(g1_rows + g2_rows + g3_rows)
 
 
 def draw_detections_on_axis(
@@ -248,7 +455,7 @@ def draw_detections_on_axis(
 ) -> None:
     """Render an image with color-coded bounding boxes and crisp text labels onto a Matplotlib axis."""
     ax.imshow(image)
-    ax.set_title(title, fontsize=10, fontweight="bold", pad=6)
+    ax.set_title(title, fontsize=9.5, fontweight="bold", pad=6)
     ax.axis("off")
 
     n = min(len(boxes), max_boxes)
@@ -299,11 +506,12 @@ def render_sample_comparison_figure(
     image_label: str,
     out_path: Path,
     iou_thresh: float = 0.5,
+    story_header: str = "",
 ) -> tuple[Path, list[dict[str, Any]]]:
     """Render a single-row side-by-side comparison figure for one image and return per-model stats."""
     model_names = list(model_predictions.keys())
     n_cols = 1 + len(model_names)
-    fig, axes = plt.subplots(1, n_cols, figsize=(4.6 * n_cols, 4.4))
+    fig, axes = plt.subplots(1, n_cols, figsize=(4.6 * n_cols, 4.5))
     if n_cols == 1:
         axes = [axes]
 
@@ -316,6 +524,7 @@ def render_sample_comparison_figure(
         title=f"Ground Truth\n({len(gt_boxes)} objects)",
     )
 
+    iou_tag = f"@{int(round(iou_thresh * 100))}"
     stats_rows: list[dict[str, Any]] = []
     for col_idx, model_name in enumerate(model_names, start=1):
         pred = model_predictions[model_name]
@@ -335,7 +544,7 @@ def render_sample_comparison_figure(
 
         panel_title = (
             f"{model_name}\n"
-            f"Pred:{stats['pred_count']} | TP:{stats['tp']} FP:{stats['fp']} FN:{stats['fn']}"
+            f"TP:{stats['tp']} FP:{stats['fp']} FN:{stats['fn']} | F1{iou_tag}:{stats['f1']:.2f}"
         )
         draw_detections_on_axis(
             axes[col_idx],
@@ -346,7 +555,8 @@ def render_sample_comparison_figure(
             title=panel_title,
         )
 
-    fig.suptitle(f"Qualitative Comparison — {image_label}", fontsize=12, fontweight="bold", y=1.01)
+    suptitle = f"{story_header} — {image_label}" if story_header else f"Qualitative Comparison — {image_label}"
+    fig.suptitle(suptitle, fontsize=11.5, fontweight="bold", y=1.02)
     saved = save_figure(fig, out_path, dpi=200)
     return saved, stats_rows
 
@@ -355,12 +565,13 @@ def render_multi_sample_grid(
     samples_data: list[dict[str, Any]],
     model_names: list[str],
     out_path: Path,
-    iou_thresh: float = 0.5,
+    default_iou_thresh: float = 0.5,
+    suptitle: str = "Qualitative Detection Comparison: PAB-NAS vs Baselines (VOC2007 Test)",
 ) -> Path:
     """Render a multi-row grid where each row is one sample and each column is GT or a model."""
     n_rows = len(samples_data)
     n_cols = 1 + len(model_names)
-    fig, axes = plt.subplots(n_rows, n_cols, figsize=(4.3 * n_cols, 3.8 * n_rows), squeeze=False)
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(4.3 * n_cols, 3.9 * n_rows), squeeze=False)
 
     for r_idx, sample in enumerate(samples_data):
         image = sample["image"]
@@ -368,15 +579,18 @@ def render_multi_sample_grid(
         gt_labels = sample["gt_labels"]
         preds = sample["predictions"]
         img_tag = sample["image_label"]
+        story_short = sample.get("story_short", "")
+        row_iou = float(sample.get("eval_iou", default_iou_thresh))
+        iou_tag = f"@{int(round(row_iou * 100))}"
 
-        gt_title = f"Ground Truth ({len(gt_boxes)} objs)" if r_idx == 0 else f"GT ({len(gt_boxes)} objs)"
+        gt_prefix = f"[{story_short}] " if story_short else ""
         draw_detections_on_axis(
             axes[r_idx, 0],
             image=image,
             boxes=gt_boxes,
             labels=gt_labels,
             scores=None,
-            title=f"{img_tag}\n{gt_title}",
+            title=f"{gt_prefix}{img_tag}\nGT ({len(gt_boxes)} objs)",
         )
 
         for c_idx, model_name in enumerate(model_names, start=1):
@@ -390,10 +604,10 @@ def render_multi_sample_grid(
                 pred_boxes=p_boxes,
                 pred_labels=p_labels,
                 pred_scores=p_scores,
-                iou_thresh=iou_thresh,
+                iou_thresh=row_iou,
             )
             header = f"{model_name}\n" if r_idx == 0 else ""
-            panel_title = f"{header}TP:{stats['tp']} FP:{stats['fp']} FN:{stats['fn']}"
+            panel_title = f"{header}TP:{stats['tp']} FP:{stats['fp']} FN:{stats['fn']} | F1{iou_tag}:{stats['f1']:.2f}"
             draw_detections_on_axis(
                 axes[r_idx, c_idx],
                 image=image,
@@ -403,12 +617,7 @@ def render_multi_sample_grid(
                 title=panel_title,
             )
 
-    fig.suptitle(
-        "Qualitative Detection Comparison: Improved RF-DETR-NAS vs Baselines (VOC2007)",
-        fontsize=14,
-        fontweight="bold",
-        y=1.005,
-    )
+    fig.suptitle(suptitle, fontsize=13.5, fontweight="bold", y=1.005)
     return save_figure(fig, out_path, dpi=200)
 
 
@@ -421,6 +630,7 @@ def predict_rfdetr_on_samples(
     device: torch.device,
     amp_dtype: torch.dtype,
     conf_thresh: float = 0.35,
+    desc: str = "RF-DETR",
 ) -> dict[int, dict[str, np.ndarray]]:
     """Run RF-DETR subnet inference on selected dataset indices and return xyxy predictions."""
     import torch
@@ -437,7 +647,7 @@ def predict_rfdetr_on_samples(
 
     results: dict[int, dict[str, np.ndarray]] = {}
     with torch.no_grad():
-        for idx in sample_indices:
+        for idx in tqdm(sample_indices, desc=desc, leave=False):
             img_t, tgt = dataset[idx]
             img_id = int(tgt["image_id"].item())
             orig_size = tgt["orig_size"].unsqueeze(0).to(device)
@@ -475,13 +685,14 @@ def predict_yolo_on_samples(
     image_ids: list[int],
     imgsz: int = 384,
     conf_thresh: float = 0.35,
+    desc: str = "YOLO",
 ) -> dict[int, dict[str, np.ndarray]]:
     """Run Ultralytics YOLO inference on selected VOC2007 images and return xyxy predictions."""
     from ultralytics import YOLO
 
     yolo_model = YOLO(str(weights_path))
     results: dict[int, dict[str, np.ndarray]] = {}
-    for img_id in image_ids:
+    for img_id in tqdm(image_ids, desc=desc, leave=False):
         info = coco.loadImgs(img_id)[0]
         img_path = str(split_dir / info["file_name"])
         res = yolo_model.predict(img_path, imgsz=imgsz, conf=conf_thresh, verbose=False)[0]
@@ -501,27 +712,27 @@ def predict_yolo_on_samples(
 
 
 def _resolve_default_rfdetr_ckpts(paths: ProjectPaths) -> dict[str, Path]:
-    """Discover available RF-DETR checkpoints (Baseline Uniform + improved PAB-NAS / Sandwich NAS)."""
+    """Discover available RF-DETR checkpoints (Uniform, Sandwich NAS, PAB-NAS)."""
     candidates: list[tuple[str, list[Path]]] = [
         (
-            "RF-DETR Uniform",
+            MODEL_UNIFORM,
             [
                 paths.nas_ema_ckpt,
                 paths.nas_latest_ckpt,
             ],
         ),
         (
-            "RF-DETR PAB-NAS",
-            [
-                paths.nas_ckpt_dir / "nas_supernet_pab_nas_ema_only.pth",
-                paths.nas_ckpt_dir / "nas_supernet_pab_nas_latest.pth",
-            ],
-        ),
-        (
-            "RF-DETR Sandwich NAS",
+            MODEL_SANDWICH,
             [
                 paths.nas_ckpt_dir / "nas_supernet_sandwich_nas_ema_only.pth",
                 paths.nas_ckpt_dir / "nas_supernet_sandwich_nas_latest.pth",
+            ],
+        ),
+        (
+            MODEL_PAB,
+            [
+                paths.nas_ckpt_dir / "nas_supernet_pab_nas_ema_only.pth",
+                paths.nas_ckpt_dir / "nas_supernet_pab_nas_latest.pth",
             ],
         ),
     ]
@@ -547,26 +758,50 @@ def _resolve_default_yolo_weights(paths: ProjectPaths) -> dict[str, Path]:
     return resolved
 
 
+def _extract_gt_for_image(coco: COCO, img_id: int) -> tuple[np.ndarray, np.ndarray]:
+    anns = coco.loadAnns(coco.getAnnIds(imgIds=img_id))
+    gt_boxes_list = []
+    gt_labels_list = []
+    for ann in anns:
+        x, y, w, h = ann["bbox"]
+        if w > 1.0 and h > 1.0:
+            gt_boxes_list.append([x, y, x + w, y + h])
+            gt_labels_list.append(int(ann["category_id"]) - 1)
+    gt_boxes = (
+        np.asarray(gt_boxes_list, dtype=np.float32)
+        if gt_boxes_list
+        else np.zeros((0, 4), dtype=np.float32)
+    )
+    gt_labels = (
+        np.asarray(gt_labels_list, dtype=np.int64)
+        if gt_labels_list
+        else np.zeros((0,), dtype=np.int64)
+    )
+    return gt_boxes, gt_labels
+
+
 def run_qualitative_sample_comparison(
     paths: ProjectPaths,
     paper_config: dict[str, Any] = PAPER,
     split: str = "test",
-    num_samples: int = 5,
-    selection_mode: str = "diverse",
+    pool_size: int = 500,
     seed: int = 42,
     explicit_image_ids: list[int] | None = None,
+    n_group1: int = 2,
+    n_group2: int = 2,
+    n_group3: int = 2,
+    min_gt_count: int = 3,
+    min_pab_f1: float = 0.85,
     subnet_cfg: dict[str, int] | None = None,
     conf_thresh: float = 0.35,
-    iou_thresh: float = 0.5,
     rfdetr_ckpts: dict[str, Path] | None = None,
     yolo_weights: dict[str, Path] | None = None,
     device_str: str | None = None,
     backup_manager: BackupManager | None = None,
-) -> tuple[pd.DataFrame, Path, list[Path]]:
-    """Run visual side-by-side sample comparison across improved RF-DETR-NAS and other models.
+) -> dict[str, Any]:
+    """Run 3-step Pool Evaluation -> PAB-NAS Advantage Ranking -> Story-Grouped Visualization.
 
-    Returns:
-        (summary_df, combined_grid_path, per_sample_paths)
+    Returns a dictionary with DataFrames and output artifact paths.
     """
     paths.ensure_dirs()
     qual_dir = paths.output_dir / "qualitative"
@@ -588,27 +823,25 @@ def run_qualitative_sample_comparison(
     }
     compare_res = int(cfg["resolution"])
 
-    dataset = None
     from rfdetr_reproduction.data.dataset import SymmetricVOCDetectionDataset
 
     dataset = SymmetricVOCDetectionDataset(split_dir, is_train=False)
     coco = dataset.coco
-    selected_ids = select_comparison_image_ids(
+    pool_ids = select_pool_image_ids(
         coco=coco,
-        num_samples=num_samples,
-        selection_mode=selection_mode,
+        pool_size=pool_size,
         seed=seed,
         explicit_image_ids=explicit_image_ids,
     )
     id_to_ds_idx = {img_id: idx for idx, img_id in enumerate(dataset.img_ids)}
-    sample_indices = [id_to_ds_idx[img_id] for img_id in selected_ids]
+    pool_indices = [id_to_ds_idx[img_id] for img_id in pool_ids]
     logger.info(
-        "Selected %d VOC2007 %s samples (mode=%s, seed=%d): image_ids=%s",
-        len(selected_ids),
+        "[Step 1: Pool Evaluation] Running on %d VOC2007 %s images (seed=%d, res=%d, conf=%.2f)",
+        len(pool_ids),
         split,
-        selection_mode,
         seed,
-        selected_ids,
+        compare_res,
+        conf_thresh,
     )
 
     resolved_rfdetr = (
@@ -627,7 +860,7 @@ def run_qualitative_sample_comparison(
             "No RF-DETR or YOLO checkpoints were found. Provide checkpoint paths or train models first."
         )
 
-    # Run inference per model
+    # --- Step 1: Run inference over the entire evaluation pool ---
     preds_by_model: dict[str, dict[int, dict[str, np.ndarray]]] = {}
 
     if resolved_rfdetr:
@@ -647,17 +880,18 @@ def run_qualitative_sample_comparison(
         adapter = RFDETRNASAdapter(official_model, paper_config=paper_config).to(device).eval()
 
         for model_name, ckpt_path in resolved_rfdetr.items():
-            logger.info("Loading %s from %s (subnet=%s)", model_name, ckpt_path, cfg)
+            logger.info("Evaluating %s from %s on %d images...", model_name, ckpt_path, len(pool_indices))
             load_ema_weights(ckpt_path, official_model, device=device)
             preds_by_model[model_name] = predict_rfdetr_on_samples(
                 adapter=adapter,
                 cfg=cfg,
                 dataset=dataset,
-                sample_indices=sample_indices,
+                sample_indices=pool_indices,
                 postprocessors=postprocessors,
                 device=device,
                 amp_dtype=amp_dtype,
                 conf_thresh=conf_thresh,
+                desc=model_name,
             )
 
         del adapter, official_model
@@ -665,103 +899,229 @@ def run_qualitative_sample_comparison(
             torch.cuda.empty_cache()
 
     for yolo_name, w_path in resolved_yolo.items():
-        logger.info("Running YOLO inference for %s from %s (imgsz=%d)", yolo_name, w_path, compare_res)
+        logger.info("Evaluating %s from %s on %d images...", yolo_name, w_path, len(pool_ids))
         preds_by_model[yolo_name] = predict_yolo_on_samples(
             weights_path=w_path,
             split_dir=split_dir,
             coco=coco,
-            image_ids=selected_ids,
+            image_ids=pool_ids,
             imgsz=compare_res,
             conf_thresh=conf_thresh,
+            desc=yolo_name,
         )
 
     model_names = list(preds_by_model.keys())
-    logger.info("Models included in qualitative comparison: %s", model_names)
+    logger.info("Models evaluated: %s", model_names)
 
-    # Render individual sample panels + collect data for combined overview grid
-    samples_data: list[dict[str, Any]] = []
-    summary_rows: list[dict[str, Any]] = []
-    per_sample_paths: list[Path] = []
+    # Pre-extract GT and compute per-image metrics at BOTH IoU=0.50 and IoU=0.75
+    gt_cache: dict[int, tuple[np.ndarray, np.ndarray, str]] = {}
+    per_image_rows: list[dict[str, Any]] = []
 
-    for img_id in selected_ids:
+    for img_id in pool_ids:
         info = coco.loadImgs(img_id)[0]
         file_name = info["file_name"]
+        gt_boxes, gt_labels = _extract_gt_for_image(coco, img_id)
+        gt_cache[img_id] = (gt_boxes, gt_labels, file_name)
+
+        for model_name in model_names:
+            pred = preds_by_model[model_name][img_id]
+            st50 = evaluate_sample_detections(
+                gt_boxes=gt_boxes,
+                gt_labels=gt_labels,
+                pred_boxes=pred["boxes"],
+                pred_labels=pred["labels"],
+                pred_scores=pred["scores"],
+                iou_thresh=0.50,
+            )
+            st75 = evaluate_sample_detections(
+                gt_boxes=gt_boxes,
+                gt_labels=gt_labels,
+                pred_boxes=pred["boxes"],
+                pred_labels=pred["labels"],
+                pred_scores=pred["scores"],
+                iou_thresh=0.75,
+            )
+            per_image_rows.append(
+                {
+                    "image_id": img_id,
+                    "file_name": file_name,
+                    "resolution": compare_res,
+                    "conf_thresh": conf_thresh,
+                    "model": model_name,
+                    "gt_count": st50["gt_count"],
+                    "pred_count": st50["pred_count"],
+                    "tp": st50["tp"],
+                    "fp": st50["fp"],
+                    "fn": st50["fn"],
+                    "precision": st50["precision"],
+                    "recall": st50["recall"],
+                    "f1": st50["f1"],
+                    "tp_75": st75["tp"],
+                    "fp_75": st75["fp"],
+                    "fn_75": st75["fn"],
+                    "precision_75": st75["precision"],
+                    "recall_75": st75["recall"],
+                    "f1_75": st75["f1"],
+                }
+            )
+
+    per_image_df = pd.DataFrame(per_image_rows)
+    per_image_csv = save_dataframe(per_image_df, qual_dir / "per_image_metrics.csv")
+
+    pool_summary_df = (
+        per_image_df.groupby("model", as_index=False)[
+            ["tp", "fp", "fn", "precision", "recall", "f1", "precision_75", "recall_75", "f1_75"]
+        ]
+        .mean()
+        .round(4)
+    )
+    pool_summary_csv = save_dataframe(pool_summary_df, qual_dir / "pool_summary_by_model.csv")
+    logger.info("Pool mean metrics (%d images):\n%s", len(pool_ids), pool_summary_df.to_string(index=False))
+
+    # --- Step 2 & Step 3: Advantage Score Ranking & Technical Story Grouping ---
+    ranking_df = pd.DataFrame()
+    selected_df = pd.DataFrame()
+    ranking_csv: Path | None = None
+    selected_csv: Path | None = None
+
+    if explicit_image_ids:
+        # Explicit IDs bypass automatic story grouping
+        selected_records = [
+            {
+                "image_id": img_id,
+                "file_name": gt_cache[img_id][2],
+                "gt_count": len(gt_cache[img_id][0]),
+                "story_group": "explicit",
+                "story_title": "Selected Sample",
+                "match_tier": "explicit",
+            }
+            for img_id in pool_ids
+        ]
+        selected_df = pd.DataFrame(selected_records)
+    elif MODEL_PAB in preds_by_model:
+        ranking_df = compute_pab_advantage_table(per_image_df)
+        ranking_csv = save_dataframe(ranking_df, qual_dir / "pab_advantage_ranking.csv")
+        selected_df = select_story_group_samples(
+            ranking_df=ranking_df,
+            n_group1=n_group1,
+            n_group2=n_group2,
+            n_group3=n_group3,
+            min_gt_count=min_gt_count,
+            min_pab_f1=min_pab_f1,
+        )
+        selected_csv = save_dataframe(selected_df, qual_dir / "selected_story_samples.csv")
+        logger.info(
+            "[Step 2 & 3] Selected %d story samples across 3 technical groups:\n%s",
+            len(selected_df),
+            selected_df[
+                [c for c in ["story_group", "match_tier", "image_id", "gt_count", "advantage_score", "f1_75_gap"] if c in selected_df.columns]
+            ].to_string(index=False),
+        )
+    else:
+        logger.warning(
+            "%s checkpoint not found; falling back to first %d pool images.",
+            MODEL_PAB,
+            n_group1 + n_group2 + n_group3,
+        )
+        fallback_ids = pool_ids[: (n_group1 + n_group2 + n_group3)]
+        selected_df = pd.DataFrame(
+            [
+                {
+                    "image_id": img_id,
+                    "file_name": gt_cache[img_id][2],
+                    "gt_count": len(gt_cache[img_id][0]),
+                    "story_group": "fallback",
+                    "story_title": "Sample Comparison",
+                    "match_tier": "fallback",
+                }
+                for img_id in fallback_ids
+            ]
+        )
+
+    # --- Render individual sample panels + per-group grids + master combined grid ---
+    per_sample_paths: list[Path] = []
+    group_grid_paths: dict[str, Path] = {}
+    all_samples_data: list[dict[str, Any]] = []
+    by_group_samples: dict[str, list[dict[str, Any]]] = {}
+
+    for _, row in selected_df.iterrows():
+        img_id = int(row["image_id"])
+        gt_boxes, gt_labels, file_name = gt_cache[img_id]
         img = Image.open(split_dir / file_name).convert("RGB")
 
-        anns = coco.loadAnns(coco.getAnnIds(imgIds=img_id))
-        gt_boxes_list = []
-        gt_labels_list = []
-        for ann in anns:
-            x, y, w, h = ann["bbox"]
-            if w > 1.0 and h > 1.0:
-                gt_boxes_list.append([x, y, x + w, y + h])
-                gt_labels_list.append(int(ann["category_id"]) - 1)
-        gt_boxes = (
-            np.asarray(gt_boxes_list, dtype=np.float32)
-            if gt_boxes_list
-            else np.zeros((0, 4), dtype=np.float32)
-        )
-        gt_labels = (
-            np.asarray(gt_labels_list, dtype=np.int64)
-            if gt_labels_list
-            else np.zeros((0,), dtype=np.int64)
-        )
+        group_key = str(row["story_group"])
+        group_meta = STORY_GROUPS.get(group_key, {"title": "Qualitative Sample", "short": "Sample", "eval_iou": 0.50})
+        eval_iou = float(group_meta["eval_iou"])
 
         sample_preds = {m: preds_by_model[m][img_id] for m in model_names}
         img_stem = Path(file_name).stem
         img_label = f"ID {img_id} ({file_name})"
-        sample_png = qual_dir / f"sample_{img_id}_{img_stem}.png"
+        sample_png = qual_dir / f"sample_{group_key}_{img_id}_{img_stem}.png"
 
-        saved_path, row_stats = render_sample_comparison_figure(
+        saved_path, _ = render_sample_comparison_figure(
             image=img,
             gt_boxes=gt_boxes,
             gt_labels=gt_labels,
             model_predictions=sample_preds,
             image_label=img_label,
             out_path=sample_png,
-            iou_thresh=iou_thresh,
+            iou_thresh=eval_iou,
+            story_header=group_meta["title"],
         )
         per_sample_paths.append(saved_path)
 
-        for st in row_stats:
-            summary_rows.append(
-                {
-                    "image_id": img_id,
-                    "file_name": file_name,
-                    "resolution": compare_res,
-                    "conf_thresh": conf_thresh,
-                    **st,
-                }
-            )
+        sample_entry = {
+            "image_id": img_id,
+            "image_label": img_label,
+            "story_group": group_key,
+            "story_short": group_meta["short"],
+            "eval_iou": eval_iou,
+            "image": img,
+            "gt_boxes": gt_boxes,
+            "gt_labels": gt_labels,
+            "predictions": sample_preds,
+        }
+        all_samples_data.append(sample_entry)
+        by_group_samples.setdefault(group_key, []).append(sample_entry)
 
-        samples_data.append(
-            {
-                "image_id": img_id,
-                "image_label": img_label,
-                "image": img,
-                "gt_boxes": gt_boxes,
-                "gt_labels": gt_labels,
-                "predictions": sample_preds,
-            }
+    # Per-group grids
+    for group_key, g_samples in by_group_samples.items():
+        if group_key not in STORY_GROUPS or not g_samples:
+            continue
+        g_meta = STORY_GROUPS[group_key]
+        g_path = render_multi_sample_grid(
+            samples_data=g_samples,
+            model_names=model_names,
+            out_path=qual_dir / f"{group_key}_grid.png",
+            default_iou_thresh=float(g_meta["eval_iou"]),
+            suptitle=g_meta["title"],
         )
+        group_grid_paths[group_key] = g_path
 
-    grid_path = render_multi_sample_grid(
-        samples_data=samples_data,
+    # Master combined grid across all selected story samples
+    master_grid_path = render_multi_sample_grid(
+        samples_data=all_samples_data,
         model_names=model_names,
         out_path=qual_dir / "qualitative_comparison_grid.png",
-        iou_thresh=iou_thresh,
+        default_iou_thresh=0.50,
+        suptitle="Qualitative Detection Comparison: PAB-NAS vs Baselines (Performance-Gap Ranked)",
     )
 
-    summary_df = pd.DataFrame(summary_rows)
-    out_csv = save_dataframe(summary_df, qual_dir / "qualitative_comparison_summary.csv")
-    logger.info("Saved qualitative comparison grid -> %s", grid_path)
-    logger.info("Saved qualitative comparison summary -> %s", out_csv)
+    sync_list: list[Path] = [per_image_csv, pool_summary_csv, master_grid_path, *per_sample_paths, *group_grid_paths.values()]
+    if ranking_csv is not None:
+        sync_list.append(ranking_csv)
+    if selected_csv is not None:
+        sync_list.append(selected_csv)
 
     if backup_manager is not None:
-        backup_manager.sync_files(
-            [out_csv, grid_path, *per_sample_paths],
-            subdir="qualitative",
-            exts=(".csv", ".png"),
-        )
+        backup_manager.sync_files(sync_list, subdir="qualitative", exts=(".csv", ".png"))
 
-    return summary_df, grid_path, per_sample_paths
+    return {
+        "per_image_df": per_image_df,
+        "pool_summary_df": pool_summary_df,
+        "ranking_df": ranking_df,
+        "selected_df": selected_df,
+        "master_grid_path": master_grid_path,
+        "group_grid_paths": group_grid_paths,
+        "per_sample_paths": per_sample_paths,
+    }

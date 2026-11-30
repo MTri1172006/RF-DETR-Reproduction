@@ -43,7 +43,7 @@ python scripts/run_grid_search.py --mode representative
 ```bash
 python scripts/run_deployment.py
 python scripts/run_baselines.py --epochs 20
-python scripts/run_qualitative_comparison.py --split test --num-samples 5 --selection-mode diverse
+python scripts/run_qualitative_comparison.py --split test --pool-size 500 --n-group1 2 --n-group2 2 --n-group3 2
 python scripts/run_segmentation.py --enable
 ```
 
