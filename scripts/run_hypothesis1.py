@@ -7,7 +7,10 @@ import argparse
 from configs.experiment_config import HYPO1_CONFIG
 from configs.nas_config import NAS_CONFIG
 from configs.paper_config import PAPER
-from rfdetr_reproduction.diagnostics.hypothesis1 import run_hypothesis1_experiment
+from rfdetr_reproduction.diagnostics.hypothesis1 import (
+    replot_hypothesis1_from_csv,
+    run_hypothesis1_experiment,
+)
 from rfdetr_reproduction.utils.backup import BackupManager
 from rfdetr_reproduction.utils.paths import ProjectPaths, add_path_args
 
@@ -18,6 +21,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--epochs", type=int, default=HYPO1_CONFIG["epochs"])
     parser.add_argument("--eval-every", type=int, default=HYPO1_CONFIG["eval_every"])
     parser.add_argument("--no-resume", action="store_true", help="Restart Hypo 1 from epoch 0.")
+    parser.add_argument(
+        "--replot-only",
+        action="store_true",
+        help="Regenerate the single Hypo 1 proof graph directly from existing hypo1_convergence.csv.",
+    )
     parser.add_argument("--max-val-batches", type=int, default=None)
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--backup-backend", choices=["local", "hf", "wandb", "s3"], default="local")
@@ -29,6 +37,11 @@ def main() -> None:
     args = parse_args()
     paths = ProjectPaths.from_env_or_args(args.data_dir, args.ckpt_dir, args.output_dir).ensure_dirs()
     backup = BackupManager(backend=args.backup_backend, destination=args.backup_dest)
+
+    if args.replot_only:
+        replot_hypothesis1_from_csv(paths=paths, hypo1_config=HYPO1_CONFIG, backup_manager=backup)
+        return
+
     run_hypothesis1_experiment(
         paths=paths,
         paper_config=PAPER,

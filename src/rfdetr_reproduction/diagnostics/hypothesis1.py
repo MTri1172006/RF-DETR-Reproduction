@@ -2,28 +2,15 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
 import pandas as pd
-import torch
 
 from configs.experiment_config import HYPO1_CONFIG
 from configs.nas_config import NAS_CONFIG
 from configs.paper_config import NUM_CLASSES, PAPER
-from rfdetr_reproduction.data.dataset import build_dataloader
-from rfdetr_reproduction.nas.adapter import (
-    RFDETRNASAdapter,
-    build_official_rfdetr_supernet,
-    ensure_coco_pretrain_checkpoint,
-    load_coco_pretrain_into_supernet,
-)
-from rfdetr_reproduction.nas.sampling import get_train_cfg
-from rfdetr_reproduction.nas.search_space import build_train_search_space
-from rfdetr_reproduction.training.checkpoint import load_hypo1_state, save_hypo1_state
-from rfdetr_reproduction.training.evaluator import evaluate_subnet_val_loss
-from rfdetr_reproduction.training.train_utils import build_paper_optimizer, resolve_device_and_amp
-from rfdetr_reproduction.training.trainer import train_one_nas_epoch
 from rfdetr_reproduction.utils.backup import BackupManager, save_dataframe
 from rfdetr_reproduction.utils.logging import get_logger
 from rfdetr_reproduction.utils.paths import ProjectPaths
@@ -32,10 +19,13 @@ from rfdetr_reproduction.utils.seed import seed_everything
 
 logger = get_logger(__name__)
 
+_EARLY_COLORS = ["#1d4ed8", "#0ea5e9", "#14b8a6", "#059669"]
+_LATE_COLORS = ["#dc2626", "#f97316", "#d97706", "#9333ea"]
+
 
 def compute_hypo1_t90_table(
     df: pd.DataFrame,
-    probes: Sequence[tuple[str, dict[str, Any]]],
+    probes: Sequence[tuple[str, Any]],
     total_epochs: int,
 ) -> pd.DataFrame:
     """Compute T90 convergence epoch and second-half drop percentage for each probe subnet."""
@@ -66,6 +56,165 @@ def compute_hypo1_t90_table(
     return pd.DataFrame(rows)
 
 
+def plot_hypo1_convergence_proof(
+    df_h1: pd.DataFrame,
+    h1_summary: pd.DataFrame,
+    out_path: Path,
+) -> Path:
+    """Render a single decisive proof graph for Hypothesis 1.
+
+    Automatically splits the N (6 or 8) probe configurations in half based on their empirical
+    convergence speed (`T90_epoch`, tie-broken by `late_drop_pct_of_total`):
+      - First N//2 configs: Early-Converging group (cool palette, solid lines)
+      - Last  N//2 configs: Late-Converging group  (warm palette, dashed lines)
+    """
+    summary = h1_summary.copy()
+    summary["_t90_sort"] = summary["T90_epoch"].fillna(float(df_h1["epoch"].max()) + 1.0)
+    summary["_late_sort"] = summary["late_drop_pct_of_total"].fillna(100.0)
+    summary = summary.sort_values(by=["_t90_sort", "_late_sort"], ascending=[True, True]).reset_index(drop=True)
+
+    n_total = len(summary)
+    half = max(1, n_total // 2)
+    early_df = summary.iloc[:half]
+    late_df = summary.iloc[half:]
+
+    epochs = df_h1["epoch"].to_numpy(dtype=float)
+
+    fig, ax = plt.subplots(figsize=(10.5, 5.8))
+
+    # Shaded convergence zones for Early vs Late T90 spans
+    early_t90s = early_df["T90_epoch"].dropna().to_numpy(dtype=float)
+    late_t90s = late_df["T90_epoch"].dropna().to_numpy(dtype=float)
+    if len(early_t90s):
+        ax.axvspan(
+            max(0.0, float(early_t90s.min()) - 0.4),
+            float(early_t90s.max()) + 0.4,
+            color="#3b82f6",
+            alpha=0.10,
+            label=f"Early T90 Zone (Ep {int(early_t90s.min())}–{int(early_t90s.max())})",
+        )
+    if len(late_t90s):
+        ax.axvspan(
+            max(0.0, float(late_t90s.min()) - 0.4),
+            float(late_t90s.max()) + 0.4,
+            color="#ef4444",
+            alpha=0.10,
+            label=f"Late T90 Zone (Ep {int(late_t90s.min())}–{int(late_t90s.max())})",
+        )
+
+    # Plot Early-Converging half (cool palette, solid lines)
+    for idx, (_, row) in enumerate(early_df.iterrows()):
+        name = str(row["probe"])
+        t90 = row["T90_epoch"]
+        l0, l_end = float(df_h1[name].iloc[0]), float(df_h1[name].iloc[-1])
+        denom = max(1e-6, l0 - l_end)
+        progress = 100.0 * (l0 - df_h1[name].to_numpy(dtype=float)) / denom
+        color = _EARLY_COLORS[idx % len(_EARLY_COLORS)]
+        t90_str = f"T90=Ep {int(t90)}" if pd.notna(t90) else "T90=N/A"
+        ax.plot(
+            epochs,
+            progress,
+            color=color,
+            linestyle="-",
+            linewidth=2.4,
+            marker="o",
+            markersize=5.5,
+            label=f"[Early] {name} ({t90_str})",
+        )
+        if pd.notna(t90):
+            i_t90 = int(np.argmin(np.abs(epochs - float(t90))))
+            ax.scatter([epochs[i_t90]], [progress[i_t90]], color=color, marker="D", s=65, zorder=5, edgecolor="white")
+
+    # Plot Late-Converging half (warm palette, dashed lines)
+    for idx, (_, row) in enumerate(late_df.iterrows()):
+        name = str(row["probe"])
+        t90 = row["T90_epoch"]
+        l0, l_end = float(df_h1[name].iloc[0]), float(df_h1[name].iloc[-1])
+        denom = max(1e-6, l0 - l_end)
+        progress = 100.0 * (l0 - df_h1[name].to_numpy(dtype=float)) / denom
+        color = _LATE_COLORS[idx % len(_LATE_COLORS)]
+        t90_str = f"T90=Ep {int(t90)}" if pd.notna(t90) else "T90=N/A"
+        ax.plot(
+            epochs,
+            progress,
+            color=color,
+            linestyle="--",
+            linewidth=2.4,
+            marker="s",
+            markersize=5.5,
+            label=f"[Late]  {name} ({t90_str})",
+        )
+        if pd.notna(t90):
+            i_t90 = int(np.argmin(np.abs(epochs - float(t90))))
+            ax.scatter([epochs[i_t90]], [progress[i_t90]], color=color, marker="D", s=65, zorder=5, edgecolor="white")
+
+    ax.axhline(90.0, color="#111827", linestyle=":", linewidth=1.6, alpha=0.85, label="90% Convergence Threshold (T90)")
+
+    # Summary callout box comparing mean T90 between the two halves
+    if len(early_t90s) and len(late_t90s):
+        mean_early = float(np.mean(early_t90s))
+        mean_late = float(np.mean(late_t90s))
+        callout = (
+            f"Early Group ({len(early_df)}/{n_total}): Mean T90 = Ep {mean_early:.1f}\n"
+            f"Late Group  ({len(late_df)}/{n_total}): Mean T90 = Ep {mean_late:.1f}\n"
+            f"Convergence Gap: +{mean_late - mean_early:.1f} epochs"
+        )
+        ax.text(
+            0.98,
+            0.05,
+            callout,
+            transform=ax.transAxes,
+            ha="right",
+            va="bottom",
+            fontsize=9.2,
+            fontweight="bold",
+            bbox={"boxstyle": "round,pad=0.45", "facecolor": "#f9fafb", "edgecolor": "#9ca3af", "alpha": 0.94},
+        )
+
+    ax.set_title(
+        f"Hypothesis 1: Early-Converging ({len(early_df)}) vs Late-Converging ({len(late_df)}) Subnets",
+        fontsize=12.5,
+        fontweight="bold",
+        pad=10,
+    )
+    ax.set_xlabel("Training Epoch", fontsize=10.5)
+    ax.set_ylabel("Normalized Convergence Progress (% of Total Loss Drop)", fontsize=10.5)
+    ax.set_ylim(-5.0, 108.0)
+    ax.set_xticks(epochs)
+    ax.grid(True, linestyle="--", alpha=0.35)
+    ax.legend(loc="lower right", bbox_to_anchor=(0.98, 0.24), fontsize=8.3, framealpha=0.92, ncol=1)
+
+    return save_figure(fig, out_path, dpi=220)
+
+
+def replot_hypothesis1_from_csv(
+    paths: ProjectPaths,
+    hypo1_config: dict[str, Any] = HYPO1_CONFIG,
+    backup_manager: BackupManager | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, Path]:
+    """Regenerate the Hypothesis 1 T90 summary table and single proof graph from existing CSV."""
+    conv_csv = paths.diagnostics_output_dir / "hypo1_convergence.csv"
+    if not conv_csv.exists():
+        raise FileNotFoundError(f"Hypothesis 1 CSV not found at {conv_csv}")
+
+    df_h1 = pd.read_csv(conv_csv).sort_values("epoch").reset_index(drop=True)
+    probe_cols = [c for c in df_h1.columns if c != "epoch"]
+    probes = [(name, None) for name in probe_cols]
+    total_epochs = int(df_h1["epoch"].max()) if len(df_h1) else int(hypo1_config["epochs"])
+
+    h1_summary = compute_hypo1_t90_table(df_h1, probes, total_epochs)
+    summary_csv = paths.diagnostics_output_dir / "hypo1_t90_summary.csv"
+    save_dataframe(h1_summary, summary_csv)
+
+    fig_path = plot_hypo1_convergence_proof(
+        df_h1, h1_summary, paths.diagnostics_output_dir / "hypo1_convergence.png"
+    )
+    logger.info("Replotted Hypo 1 single proof graph -> %s", fig_path)
+    if backup_manager is not None:
+        backup_manager.sync_files([conv_csv, summary_csv, fig_path], subdir="diagnostics")
+    return df_h1, h1_summary, fig_path
+
+
 def run_hypothesis1_experiment(
     paths: ProjectPaths,
     paper_config: dict[str, Any] = PAPER,
@@ -79,6 +228,22 @@ def run_hypothesis1_experiment(
     backup_manager: BackupManager | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Run Hypothesis 1 experiment using shared trainer, evaluator, and atomic checkpointing."""
+    import torch
+
+    from rfdetr_reproduction.data.dataset import build_dataloader
+    from rfdetr_reproduction.nas.adapter import (
+        RFDETRNASAdapter,
+        build_official_rfdetr_supernet,
+        ensure_coco_pretrain_checkpoint,
+        load_coco_pretrain_into_supernet,
+    )
+    from rfdetr_reproduction.nas.sampling import get_train_cfg
+    from rfdetr_reproduction.nas.search_space import build_train_search_space
+    from rfdetr_reproduction.training.checkpoint import load_hypo1_state, save_hypo1_state
+    from rfdetr_reproduction.training.evaluator import evaluate_subnet_val_loss
+    from rfdetr_reproduction.training.train_utils import build_paper_optimizer, resolve_device_and_amp
+    from rfdetr_reproduction.training.trainer import train_one_nas_epoch
+
     paths.ensure_dirs()
     seed_everything(int(hypo1_config["seed"]))
     device, amp_dtype, is_cuda = resolve_device_and_amp(device_str)
@@ -199,28 +364,9 @@ def run_hypothesis1_experiment(
     summary_csv = paths.diagnostics_output_dir / "hypo1_t90_summary.csv"
     save_dataframe(h1_summary, summary_csv)
 
-    fig, axes = plt.subplots(1, 2, figsize=(13, 4.5))
-    for name, _ in probes:
-        axes[0].plot(df_h1["epoch"], df_h1[name], marker="o", label=name)
-        l0, l_end = df_h1[name].iloc[0], df_h1[name].iloc[-1]
-        denom = max(1e-6, l0 - l_end)
-        progress = 100.0 * (l0 - df_h1[name]) / denom
-        axes[1].plot(df_h1["epoch"], progress, marker="o", label=name)
-
-    axes[0].set_title("Hypo 1: Validation Loss by Epoch per Architecture")
-    axes[0].set_xlabel("Epoch")
-    axes[0].set_ylabel("Val Loss")
-    axes[0].grid(True, alpha=0.4)
-    axes[0].legend(fontsize=8)
-
-    axes[1].axhline(90, color="black", linestyle="--", alpha=0.5, label="90% Convergence (T90)")
-    axes[1].set_title("Hypo 1: Normalized Convergence Progress (% total drop)")
-    axes[1].set_xlabel("Epoch")
-    axes[1].set_ylabel("Convergence Progress (%)")
-    axes[1].grid(True, alpha=0.4)
-    axes[1].legend(fontsize=8)
-
-    fig_path = save_figure(fig, paths.diagnostics_output_dir / "hypo1_convergence.png", dpi=200)
+    fig_path = plot_hypo1_convergence_proof(
+        df_h1, h1_summary, paths.diagnostics_output_dir / "hypo1_convergence.png"
+    )
     logger.info("Hypo 1 T90 Summary:\n%s", h1_summary.round(4).to_string(index=False))
 
     if backup_manager is not None:

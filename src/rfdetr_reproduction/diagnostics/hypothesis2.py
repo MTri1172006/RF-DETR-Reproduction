@@ -2,23 +2,16 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import pandas as pd
-import torch
 
 from configs.experiment_config import HYPO2_CONFIG
 from configs.nas_config import NAS_CONFIG
 from configs.paper_config import NUM_CLASSES, PAPER
-from rfdetr_reproduction.data.dataset import build_dataloader
-from rfdetr_reproduction.nas.adapter import RFDETRNASAdapter, build_official_rfdetr_supernet
-from rfdetr_reproduction.nas.sampling import get_train_cfg, sample_biased_subnet
-from rfdetr_reproduction.nas.search_space import build_train_search_space
-from rfdetr_reproduction.training.evaluator import evaluate_subnet_val_loss
-from rfdetr_reproduction.training.train_utils import build_paper_optimizer, resolve_device_and_amp
-from rfdetr_reproduction.training.trainer import train_one_nas_epoch
 from rfdetr_reproduction.utils.backup import BackupManager, save_dataframe
 from rfdetr_reproduction.utils.logging import get_logger
 from rfdetr_reproduction.utils.paths import ProjectPaths
@@ -26,6 +19,181 @@ from rfdetr_reproduction.utils.plotting import plt, save_figure
 from rfdetr_reproduction.utils.seed import seed_everything
 
 logger = get_logger(__name__)
+
+_PROB_STYLES = {
+    0.0: ("Uniform", "#3b82f6"),
+    0.3: ("p(A) = 0.3", "#f59e0b"),
+    0.7: ("p(A) = 0.7", "#22c55e"),
+    1.0: ("p(A) = 1.0", "#ef4444"),
+}
+
+
+def _extract_res_label(watch_name: str) -> str:
+    """Extract resolution number (e.g. '640' from 'big_A_640_p16_w2') for clean X-axis ticks."""
+    match = re.search(r"(\d{3,4})", watch_name)
+    return match.group(1) if match else watch_name
+
+
+def plot_hypo2_loss_drift_bar(
+    df_h2: pd.DataFrame,
+    watch_names: Sequence[str],
+    out_path: Path,
+    base_epoch: int = 20,
+    highlight_probs: Sequence[float] | None = (0.0, 0.7, 1.0),
+) -> Path:
+    """Render the clean grouped bar chart of Loss Drift (Delta Val Loss) at final epoch by Resolution.
+
+    Matches the clear visual layout comparing `Uniform`, `p(A) = 0.7`, and `p(A) = 1.0`
+    across `640 -> 512 -> 384 -> 320` (with horizontal dashed baseline at y=0.0).
+    """
+    max_ex_ep = int(df_h2["extra_epoch"].max())
+    final_ep = int(base_epoch) + max_ex_ep
+    final_df = df_h2[df_h2["extra_epoch"] == max_ex_ep].copy()
+    final_df["_p_round"] = final_df["p_big"].round(2)
+
+    available_probs = sorted(final_df["_p_round"].unique().tolist())
+    if highlight_probs is not None:
+        selected_probs = [round(float(p), 2) for p in highlight_probs if round(float(p), 2) in available_probs]
+        if not selected_probs:
+            selected_probs = available_probs
+    else:
+        selected_probs = available_probs
+
+    x = np.arange(len(watch_names))
+    n_bars = len(selected_probs)
+    group_width = 0.72
+    bar_width = group_width / max(1, n_bars)
+
+    fig, ax = plt.subplots(figsize=(10.0, 5.4))
+
+    all_vals: list[float] = []
+    for b_idx, p_val in enumerate(selected_probs):
+        sub = final_df[final_df["_p_round"] == p_val]
+        vals = [float(sub.iloc[0][f"delta_{name}"]) if len(sub) else 0.0 for name in watch_names]
+        all_vals.extend(vals)
+
+        label, color = _PROB_STYLES.get(p_val, (f"p(A) = {p_val:.1f}", "#6b7280"))
+        offset = (b_idx - (n_bars - 1) / 2.0) * bar_width
+        bars = ax.bar(
+            x + offset,
+            vals,
+            width=bar_width * 0.86,
+            color=color,
+            label=label,
+            zorder=3,
+            edgecolor="none",
+        )
+        for bar, v in zip(bars, vals):
+            y_pos = v + 0.04 if v >= 0 else v - 0.05
+            va = "bottom" if v >= 0 else "top"
+            ax.text(
+                bar.get_x() + bar.get_width() / 2.0,
+                y_pos,
+                f"{v:+.2f}",
+                ha="center",
+                va=va,
+                fontsize=8.8,
+                fontweight="bold",
+                color="#1f2937",
+            )
+
+    ax.axhline(0.0, color="#6b7280", linestyle="--", linewidth=1.3, zorder=2)
+    ax.set_xticks(x)
+    ax.set_xticklabels([_extract_res_label(n) for n in watch_names], fontsize=11, fontweight="bold")
+    ax.set_xlabel("Resolution", fontsize=11.5, fontweight="bold", labelpad=8)
+    ax.set_ylabel("Loss Drift (Δ Val Loss, + = worse)", fontsize=11)
+    ax.set_title(
+        f"So sánh Loss Drift tại epoch {final_ep}",
+        fontsize=13,
+        fontweight="bold",
+        loc="left",
+        pad=12,
+    )
+
+    if all_vals:
+        y_min = min(min(all_vals) - 0.25, -0.25)
+        y_max = max(max(all_vals) + 0.35, 0.6)
+        ax.set_ylim(y_min, y_max)
+
+    ax.grid(axis="y", linestyle="-", alpha=0.28, zorder=0)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.legend(
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.15),
+        ncol=n_bars,
+        frameon=False,
+        fontsize=10.5,
+    )
+    return save_figure(fig, out_path, dpi=220)
+
+
+def plot_hypo2_interference_curves(
+    df_h2: pd.DataFrame,
+    watch_names: Sequence[str],
+    probs: Sequence[float],
+    out_path: Path,
+    base_epoch: int = 20,
+) -> Path:
+    """Render the supplementary 4-panel epoch-by-epoch Delta Val Loss drift curves."""
+    fig, axes = plt.subplots(1, len(watch_names), figsize=(16, 4.0), sharey=False)
+    if len(watch_names) == 1:
+        axes = [axes]
+    for ax, name in zip(axes, watch_names):
+        for p_big in probs:
+            sub = df_h2[np.isclose(df_h2["p_big"], p_big)].sort_values("extra_epoch")
+            if len(sub):
+                ax.plot(sub["extra_epoch"], sub[f"delta_{name}"], marker="o", label=f"p(A)={p_big:.2f}")
+        ax.axhline(0.0, color="black", linestyle="--", alpha=0.5)
+        ax.set_title(name, fontsize=10, fontweight="bold")
+        ax.set_xlabel(f"Extra Epochs (from Ep {base_epoch})")
+        ax.set_ylabel("Delta Val Loss (+ = worse)")
+        ax.grid(True, alpha=0.4)
+        ax.legend(fontsize=8)
+    fig.suptitle(
+        "Hypo 2 (Supplementary): Validation Loss Drift (Delta L) across Extra Epochs",
+        fontweight="bold",
+    )
+    return save_figure(fig, out_path, dpi=200)
+
+
+def replot_hypothesis2_from_csv(
+    paths: ProjectPaths,
+    hypo2_config: dict[str, Any] = HYPO2_CONFIG,
+    highlight_probs: Sequence[float] | None = (0.0, 0.7, 1.0),
+    backup_manager: BackupManager | None = None,
+) -> tuple[pd.DataFrame, Path, Path]:
+    """Regenerate both Hypothesis 2 figures (main grouped bar + supplementary curves) from existing CSV."""
+    h2_csv = paths.diagnostics_output_dir / "hypo2_interference.csv"
+    if not h2_csv.exists():
+        raise FileNotFoundError(f"Hypothesis 2 CSV not found at {h2_csv}")
+
+    df_h2 = pd.read_csv(h2_csv)
+    watch_names = [name for name, _ in hypo2_config["watch"] if f"delta_{name}" in df_h2.columns]
+    if not watch_names:
+        watch_names = [c[len("delta_") :] for c in df_h2.columns if c.startswith("delta_")]
+
+    probs = sorted(df_h2["p_big"].unique().tolist())
+    base_ep = int(hypo2_config.get("expected_base_epoch", 20))
+
+    bar_path = plot_hypo2_loss_drift_bar(
+        df_h2=df_h2,
+        watch_names=watch_names,
+        out_path=paths.diagnostics_output_dir / "hypo2_loss_drift_bar.png",
+        base_epoch=base_ep,
+        highlight_probs=highlight_probs,
+    )
+    curves_path = plot_hypo2_interference_curves(
+        df_h2=df_h2,
+        watch_names=watch_names,
+        probs=probs,
+        out_path=paths.diagnostics_output_dir / "hypo2_interference.png",
+        base_epoch=base_ep,
+    )
+    logger.info("Replotted Hypo 2 bar chart -> %s & curves -> %s", bar_path, curves_path)
+    if backup_manager is not None:
+        backup_manager.sync_files([h2_csv, bar_path, curves_path], subdir="diagnostics")
+    return df_h2, bar_path, curves_path
 
 
 def run_hypothesis2_experiment(
@@ -37,9 +205,20 @@ def run_hypothesis2_experiment(
     extra_epochs: int | None = None,
     device_str: str | None = None,
     max_val_batches: int | None = None,
+    highlight_probs: Sequence[float] | None = (0.0, 0.7, 1.0),
     backup_manager: BackupManager | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Continue training from `nas_supernet_latest.pth` under varying p(A) and measure weight drift."""
+    import torch
+
+    from rfdetr_reproduction.data.dataset import build_dataloader
+    from rfdetr_reproduction.nas.adapter import RFDETRNASAdapter, build_official_rfdetr_supernet
+    from rfdetr_reproduction.nas.sampling import get_train_cfg, sample_biased_subnet
+    from rfdetr_reproduction.nas.search_space import build_train_search_space
+    from rfdetr_reproduction.training.evaluator import evaluate_subnet_val_loss
+    from rfdetr_reproduction.training.train_utils import build_paper_optimizer, resolve_device_and_amp
+    from rfdetr_reproduction.training.trainer import train_one_nas_epoch
+
     paths.ensure_dirs()
     ckpt_path = Path(checkpoint_path) if checkpoint_path is not None else paths.nas_latest_ckpt
     if not ckpt_path.exists():
@@ -63,6 +242,7 @@ def run_hypothesis2_experiment(
     watch_list = [
         (name, get_train_cfg(valid_train_configs, *spec)) for name, spec in hypo2_config["watch"]
     ]
+    watch_names = [name for name, _ in watch_list]
 
     _, train_loader = build_dataloader(
         paths.dataset_root / "train",
@@ -204,7 +384,7 @@ def run_hypothesis2_experiment(
 
     df_h2 = pd.DataFrame(h2_rows)
     final = df_h2[df_h2["extra_epoch"] == n_extra].set_index("p_big")
-    delta_cols = [f"delta_{n}" for n, _ in watch_list]
+    delta_cols = [f"delta_{n}" for n in watch_names]
     h2_summary = final[["frac_steps_A"] + delta_cols].copy()
     if 0.0 in h2_summary.index:
         for col in delta_cols:
@@ -212,24 +392,22 @@ def run_hypothesis2_experiment(
     summary_csv = paths.diagnostics_output_dir / "hypo2_summary.csv"
     save_dataframe(h2_summary, summary_csv, index=True)
 
-    fig, axes = plt.subplots(1, len(watch_list), figsize=(16, 4.0), sharey=False)
-    for ax, (name, _) in zip(axes, watch_list):
-        for p_big in probs:
-            sub = df_h2[df_h2["p_big"] == p_big].sort_values("extra_epoch")
-            ax.plot(sub["extra_epoch"], sub[f"delta_{name}"], marker="o", label=f"p(A)={p_big:.2f}")
-        ax.axhline(0.0, color="black", linestyle="--", alpha=0.5)
-        ax.set_title(name, fontsize=10, fontweight="bold")
-        ax.set_xlabel(f"Extra Epochs (from Ep {base_ep})")
-        ax.set_ylabel("Delta Val Loss (+ = worse)")
-        ax.grid(True, alpha=0.4)
-        ax.legend(fontsize=8)
-    fig.suptitle(
-        "Hypo 2: Validation Loss Drift (Delta L) when Oversampling Large Subnet A (640/p16/w2)",
-        fontweight="bold",
+    bar_path = plot_hypo2_loss_drift_bar(
+        df_h2=df_h2,
+        watch_names=watch_names,
+        out_path=paths.diagnostics_output_dir / "hypo2_loss_drift_bar.png",
+        base_epoch=base_ep,
+        highlight_probs=highlight_probs,
     )
-    fig_path = save_figure(fig, paths.diagnostics_output_dir / "hypo2_interference.png", dpi=200)
+    curves_path = plot_hypo2_interference_curves(
+        df_h2=df_h2,
+        watch_names=watch_names,
+        probs=probs,
+        out_path=paths.diagnostics_output_dir / "hypo2_interference.png",
+        base_epoch=base_ep,
+    )
     logger.info("Hypo 2 Summary:\n%s", h2_summary.round(4).to_string())
 
     if backup_manager is not None:
-        backup_manager.sync_files([h2_csv, summary_csv, fig_path], subdir="diagnostics")
+        backup_manager.sync_files([h2_csv, summary_csv, bar_path, curves_path], subdir="diagnostics")
     return df_h2, h2_summary

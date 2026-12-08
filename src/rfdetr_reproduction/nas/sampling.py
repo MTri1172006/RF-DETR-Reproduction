@@ -56,11 +56,15 @@ def sample_biased_subnet(
 class AdaptiveNASSampler:
     """Supports 3 Weight-Sharing NAS sampling strategies:
 
-    - `uniform`: baseline uniform sampling across all valid train configs.
-    - `pruned_anchor`: Conflict-Guided Pruning (drops p=32, w=4) + 2-phase Anchor-Budgeted
-      allocation (Phase 1 uniform on pruned space; Phase 2 ~68% core Pareto / ~32% small anchors).
-    - `sandwich`: Sandwich Micro-Batching across 4 micro-steps per optimizer step
-      (slot 0 = large Pareto anchor, slot 1 = small anchor, slots 2-3 = pruned/core).
+    - `uniform`: baseline uniform sampling across all 111 valid train configs.
+    - `pruned_anchor`: 2-phase schedule:
+        * Phase 1 (Epochs 1..phase1_epochs): uniform warm-up across all 111 valid train configs.
+        * Phase 2 (Epochs > phase1_epochs): Conflict-Guided Pruning (drops p=32, w=4) +
+          Anchor-Budgeted allocation (~68% core Pareto / ~32% small anchors).
+    - `sandwich`:
+        * Phase 1 (Epochs 1..phase1_epochs): uniform warm-up across all 111 valid train configs.
+        * Phase 2 (Epochs > phase1_epochs): pruned Sandwich Micro-Batching across 4 micro-steps
+          per optimizer step (slot 0 = large Pareto anchor, slot 1 = small anchor, slots 2-3 = core).
     """
 
     VALID_STRATEGIES = ("uniform", "pruned_anchor", "sandwich")
@@ -154,20 +158,24 @@ class AdaptiveNASSampler:
             return self.rng.choice(self.all_configs)
 
         if self.strategy == "pruned_anchor":
+            # Phase 1 (Epochs 1..phase1_epochs): full 111-architecture uniform warm-up
             if epoch <= self.phase1_epochs:
-                return self.rng.choice(self.pruned_configs)
+                return self.rng.choice(self.all_configs)
+            # Phase 2 (Epochs > phase1_epochs): Conflict-Guided Pruning + Anchor-Budgeted allocation
             if self.rng.random() < self.core_prob:
                 return self.rng.choice(self.core_configs)
             return self.rng.choice(self.anchor_configs)
 
         if self.strategy == "sandwich":
+            # Phase 1 (Epochs 1..phase1_epochs): full 111-architecture uniform warm-up
+            if epoch <= self.phase1_epochs:
+                return self.rng.choice(self.all_configs)
+            # Phase 2 (Epochs > phase1_epochs): pruned Sandwich Micro-Batching
             slot = micro_step_idx % 4
             if slot == 0:
                 return self.rng.choice(self.large_anchors)
             if slot == 1:
                 return self.rng.choice(self.small_anchors)
-            if epoch <= self.phase1_epochs:
-                return self.rng.choice(self.pruned_configs)
             return self.rng.choice(self.core_configs)
 
         raise ValueError(f"Unknown sampling strategy: {self.strategy}")
