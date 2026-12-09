@@ -95,13 +95,14 @@ def pi_resize_patch_embed(weight: torch.Tensor, target_patch_size: int) -> torch
 
     key = (old_h, target_patch_size, str(weight.device))
     if key not in _PI_CACHE:
-        mat_b = _build_bilinear_resize_matrix(target_patch_size, old_h, weight.device, torch.float32)
-        pinv_bt = torch.linalg.pinv(mat_b.T)
+        # B maps old_h x old_h -> target x target, shape [target^2, old^2]
+        mat_b = _build_bilinear_resize_matrix(old_h, target_patch_size, weight.device, torch.float32)
+        pinv_bt = torch.linalg.pinv(mat_b.T)  # shape [target^2, old^2]
         _PI_CACHE[key] = pinv_bt
 
     pinv_bt = _PI_CACHE[key].to(device=weight.device, dtype=weight.dtype)
     w_flat = weight.reshape(c_out * c_in, old_h * old_w)
-    w_new = w_flat @ pinv_bt
+    w_new = w_flat @ pinv_bt.T  # [C_out*C_in, old^2] @ [old^2, target^2] -> [C_out*C_in, target^2]
     return w_new.reshape(c_out, c_in, target_patch_size, target_patch_size)
 
 
@@ -302,8 +303,12 @@ class RFDETRNASAdapter(nn.Module):
         ps = int(cfg["patch_size"])
         self._patch_hook_active_size = ps
         for mod in self.model.backbone.modules():
-            if hasattr(mod, "patch_size") and isinstance(getattr(mod, "patch_size"), int):
-                mod.patch_size = ps
+            if hasattr(mod, "patch_size"):
+                cur = getattr(mod, "patch_size")
+                if isinstance(cur, int):
+                    mod.patch_size = ps
+                elif isinstance(cur, tuple) and len(cur) == 2:
+                    mod.patch_size = (ps, ps)
             if hasattr(mod, "config") and hasattr(mod.config, "patch_size"):
                 mod.config.patch_size = ps
 
