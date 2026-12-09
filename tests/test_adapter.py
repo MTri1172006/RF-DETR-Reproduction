@@ -100,9 +100,9 @@ class TestPIResizePatchEmbed(unittest.TestCase):
                     msg=f"Exact scale mismatch at target_ps={target_ps}: ratio={ratio:.4f}",
                 )
             else:
-                # Downsampling projects onto target_ps^2 dims, so allow small boundary tolerance,
-                # while still rejecting the buggy (P_new / P_old)^2 collapse (0.33x at p=8).
-                self.assertGreater(ratio, 0.85, msg=f"Scale collapsed at target_ps={target_ps}: ratio={ratio:.4f}")
+                # For 14->8 bilinear (align_corners=False, no antialias), the exact PI-resize
+                # constant-patch ratio is ~0.8035 (vs 0.3265 under the buggy (P_new/P_old)^2 scaling).
+                self.assertGreater(ratio, 0.75, msg=f"Scale collapsed at target_ps={target_ps}: ratio={ratio:.4f}")
                 self.assertLess(ratio, 1.15, msg=f"Scale exploded at target_ps={target_ps}: ratio={ratio:.4f}")
 
 
