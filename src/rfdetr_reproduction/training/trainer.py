@@ -72,11 +72,7 @@ def train_one_nas_epoch(
     if is_cuda:
         torch.cuda.reset_peak_memory_stats(device)
 
-    current_cfg = (
-        subnet_sampler.sample(epoch=epoch_idx, micro_step_idx=0)
-        if is_adaptive
-        else fallback_sampler()
-    )
+    current_cfg: dict[str, Any] | None = None
     total_loader_steps = len(train_loader) if max_steps is None else min(len(train_loader), max_steps)
 
     for step, (img_list, targets) in enumerate(
@@ -87,7 +83,7 @@ def train_one_nas_epoch(
 
         micro_idx = step % accum_steps
         if is_adaptive:
-            if subnet_sampler.strategy == "sandwich":
+            if subnet_sampler.strategy == "sandwich" and epoch_idx > subnet_sampler.phase1_epochs:
                 current_cfg = subnet_sampler.sample(epoch=epoch_idx, micro_step_idx=micro_idx)
                 sampled_hist.append(
                     (current_cfg["resolution"], current_cfg["patch_size"], current_cfg["num_windows"])
@@ -216,6 +212,8 @@ def run_nas_training(
         pretrain_ckpt = ensure_coco_pretrain_checkpoint(paths.coco_pretrain_path)
         load_coco_pretrain_into_supernet(official_model, pretrain_ckpt)
 
+    # Create EMA deepcopy BEFORE wrapping official_model in RFDETRNASAdapter so no closure leaks
+    ema_tracker = SupernetEMA(official_model, decay=float(paper_config["ema_decay"]))
     nas_model = RFDETRNASAdapter(official_model, paper_config=paper_config).to(device)
     optimizer = build_paper_optimizer(
         nas_model,
@@ -223,7 +221,6 @@ def run_nas_training(
         layer_decay=float(paper_config["layerwise_lr_decay"]),
         weight_decay=float(paper_config["weight_decay"]),
     )
-    ema_tracker = SupernetEMA(nas_model.model, decay=float(paper_config["ema_decay"]))
     scaler = torch.amp.GradScaler(device.type, enabled=(is_cuda and amp_dtype == torch.float16))
 
     _, train_loader = build_dataloader(

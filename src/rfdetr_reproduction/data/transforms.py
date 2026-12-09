@@ -1,6 +1,7 @@
 """Symmetric detection augmentations following RF-DETR paper protocol.
 
-- Multi-scale factor range (0.5, 1.5)
+- Batch-level multi-scale resizing is handled once in `prepare_batch_for_resolution`
+  (avoids double interpolation blur and preserves RandomCrop eligibility on VOC images)
 - HorizontalFlip (p=0.5)
 - RandomCrop (p=0.5)
 - ImageNet normalization
@@ -24,19 +25,15 @@ def apply_symmetric_detection_transforms(
     is_train: bool = True,
     scale_range: tuple[float, float] = (0.5, 1.5),
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
-    """Apply paper-exact train/eval transforms and return normalized tensor + cxcywh boxes."""
+    """Apply paper-exact train/eval transforms and return normalized tensor + cxcywh boxes.
+
+    Note: `scale_range` is retained for API compatibility; multi-scale resizing is applied
+    once at the batch level by `prepare_batch_for_resolution` to prevent double interpolation.
+    """
+    _ = scale_range
     _, height, width = img_t.shape
 
     if is_train:
-        scale = random.uniform(*scale_range)
-        new_h = max(128, int(height * scale))
-        new_w = max(128, int(width * scale))
-        img_t = TF.resize(img_t, [new_h, new_w], antialias=True)
-        if len(boxes) > 0:
-            boxes[:, [0, 2]] *= new_w / width
-            boxes[:, [1, 3]] *= new_h / height
-        height, width = new_h, new_w
-
         if random.random() < 0.5:
             img_t = TF.hflip(img_t)
             if len(boxes) > 0:

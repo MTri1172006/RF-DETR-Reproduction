@@ -152,6 +152,15 @@ def build_official_rfdetr_supernet(
             postprocessors = {"bbox": postprocessors}
         model.to(device)
         criterion.to(device)
+        wbi = None
+        for mod in model.backbone.modules():
+            if hasattr(mod, "window_block_indexes"):
+                wbi = getattr(mod, "window_block_indexes")
+                break
+            if hasattr(mod, "config") and hasattr(mod.config, "window_block_indexes"):
+                wbi = getattr(mod.config, "window_block_indexes")
+                break
+        logger.info("[Supernet] Verified backbone window_block_indexes=%s", wbi)
         return model, criterion, postprocessors, mc
 
     build_model = find_rfdetr_symbol("build_model", ["rfdetr.models.lwdetr", "rfdetr.models"])

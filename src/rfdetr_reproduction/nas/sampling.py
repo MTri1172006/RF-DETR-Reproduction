@@ -58,16 +58,21 @@ class AdaptiveNASSampler:
 
     - `uniform`: baseline uniform sampling across all 111 valid train configs.
     - `pruned_anchor`: 2-phase schedule:
+        * Phase 1 (Epochs 1..phase1_epochs): uniform warm-up across the 28 conflict-pruned configs
+          (drops p=32, w=4).
+        * Phase 2 (Epochs > phase1_epochs): Anchor-Budgeted allocation (~68% core Pareto / ~32% small anchors).
+    - `sandwich`:
+        * Phase 1 (Epochs 1..phase1_epochs): uniform warm-up across the 28 conflict-pruned configs
+          (drops p=32, w=4).
+        * Phase 2 (Epochs > phase1_epochs): pruned Sandwich Micro-Batching across 4 micro-steps
+          per optimizer step (slot 0 = large Pareto anchor, slot 1 = small anchor, slots 2-3 = core).
+    - `pruned_anchor_warmup111`: 2-phase delayed-pruning ablation:
         * Phase 1 (Epochs 1..phase1_epochs): uniform warm-up across all 111 valid train configs.
         * Phase 2 (Epochs > phase1_epochs): Conflict-Guided Pruning (drops p=32, w=4) +
           Anchor-Budgeted allocation (~68% core Pareto / ~32% small anchors).
-    - `sandwich`:
-        * Phase 1 (Epochs 1..phase1_epochs): uniform warm-up across all 111 valid train configs.
-        * Phase 2 (Epochs > phase1_epochs): pruned Sandwich Micro-Batching across 4 micro-steps
-          per optimizer step (slot 0 = large Pareto anchor, slot 1 = small anchor, slots 2-3 = core).
     """
 
-    VALID_STRATEGIES = ("uniform", "pruned_anchor", "sandwich")
+    VALID_STRATEGIES = ("uniform", "pruned_anchor", "sandwich", "pruned_anchor_warmup111")
 
     def __init__(
         self,
@@ -158,7 +163,16 @@ class AdaptiveNASSampler:
             return self.rng.choice(self.all_configs)
 
         if self.strategy == "pruned_anchor":
-            # Phase 1 (Epochs 1..phase1_epochs): full 111-architecture uniform warm-up
+            # Phase 1 (Epochs 1..phase1_epochs): uniform warm-up over 28 pruned configs
+            if epoch <= self.phase1_epochs:
+                return self.rng.choice(self.pruned_configs)
+            # Phase 2 (Epochs > phase1_epochs): Anchor-Budgeted allocation
+            if self.rng.random() < self.core_prob:
+                return self.rng.choice(self.core_configs)
+            return self.rng.choice(self.anchor_configs)
+
+        if self.strategy == "pruned_anchor_warmup111":
+            # Phase 1 (Epochs 1..phase1_epochs): full 111-architecture uniform warm-up (delayed pruning)
             if epoch <= self.phase1_epochs:
                 return self.rng.choice(self.all_configs)
             # Phase 2 (Epochs > phase1_epochs): Conflict-Guided Pruning + Anchor-Budgeted allocation
@@ -167,9 +181,9 @@ class AdaptiveNASSampler:
             return self.rng.choice(self.anchor_configs)
 
         if self.strategy == "sandwich":
-            # Phase 1 (Epochs 1..phase1_epochs): full 111-architecture uniform warm-up
+            # Phase 1 (Epochs 1..phase1_epochs): uniform warm-up over 28 pruned configs
             if epoch <= self.phase1_epochs:
-                return self.rng.choice(self.all_configs)
+                return self.rng.choice(self.pruned_configs)
             # Phase 2 (Epochs > phase1_epochs): pruned Sandwich Micro-Batching
             slot = micro_step_idx % 4
             if slot == 0:

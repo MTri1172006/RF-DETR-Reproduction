@@ -52,7 +52,7 @@ GRID_SEARCH_CONFIG = {
     "latency_warmup": 10,
     "latency_repeats": 30,
     "latency_buffer_sec": 0.2,
-    "score_thresh": 0.01,
+    "score_thresh": 0.0,
     "max_images": None,
 }
 

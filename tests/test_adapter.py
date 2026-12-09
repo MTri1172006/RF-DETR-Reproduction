@@ -84,26 +84,31 @@ class TestPIResizePatchEmbed(unittest.TestCase):
             )
 
     def test_constant_input_scale_preserved_for_all_sizes(self) -> None:
-        """Constant filter + constant patch must keep ~1x scale, not (P_new / P_old)^2."""
-        w_old = torch.ones(4, 3, 14, 14)
+        """Upsampling preserves constant-patch output exactly; downsampling avoids (P_new / P_old)^2 collapse."""
+        w_rand = torch.randn(16, 3, 14, 14)
         x_old = torch.ones(2, 3, 14, 14)
-        out_old = F.conv2d(x_old, w_old, stride=14)
+        out_old_rand = F.conv2d(x_old, w_rand, stride=14)
 
-        for target_ps in (8, 12, 14, 16, 32):
-            w_new = pi_resize_patch_embed(w_old, target_ps)
+        # 1. Upsampling / identity (target_ps >= 14): exact preservation
+        for target_ps in (14, 16, 32):
+            w_new = pi_resize_patch_embed(w_rand, target_ps)
             x_new = torch.ones(2, 3, target_ps, target_ps)
             out_new = F.conv2d(x_new, w_new, stride=target_ps)
-            ratio = (out_new / out_old).mean().item()
-            if target_ps >= 14:
-                self.assertTrue(
-                    torch.allclose(out_new, out_old, atol=1e-3, rtol=1e-3),
-                    msg=f"Exact scale mismatch at target_ps={target_ps}: ratio={ratio:.4f}",
-                )
-            else:
-                # For 14->8 bilinear (align_corners=False, no antialias), the exact PI-resize
-                # constant-patch ratio is ~0.8035 (vs 0.3265 under the buggy (P_new/P_old)^2 scaling).
-                self.assertGreater(ratio, 0.75, msg=f"Scale collapsed at target_ps={target_ps}: ratio={ratio:.4f}")
-                self.assertLess(ratio, 1.15, msg=f"Scale exploded at target_ps={target_ps}: ratio={ratio:.4f}")
+            self.assertTrue(
+                torch.allclose(out_new, out_old_rand, atol=1e-3, rtol=1e-3),
+                msg=f"Scale mismatch at target_ps={target_ps}: max_diff={(out_new - out_old_rand).abs().max().item()}",
+            )
+
+        # 2. Downsampling (target_ps < 14): verify scale stays near 1.0 (not collapsed to (P_new/14)^2)
+        w_const = torch.ones(1, 3, 14, 14)
+        out_old_const = F.conv2d(x_old, w_const, stride=14)
+        for target_ps in (8, 12):
+            w_new = pi_resize_patch_embed(w_const, target_ps)
+            x_new = torch.ones(2, 3, target_ps, target_ps)
+            out_new = F.conv2d(x_new, w_new, stride=target_ps)
+            ratio = (out_new / out_old_const).mean().item()
+            self.assertGreater(ratio, 0.75, msg=f"Downsampling scale collapsed at target_ps={target_ps}: ratio={ratio:.4f}")
+            self.assertLess(ratio, 1.15, msg=f"Downsampling scale exploded at target_ps={target_ps}: ratio={ratio:.4f}")
 
 
 class TestRFDETRNASAdapterPatchSizeSync(unittest.TestCase):

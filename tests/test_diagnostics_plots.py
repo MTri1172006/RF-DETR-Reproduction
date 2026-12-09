@@ -9,6 +9,7 @@ from pathlib import Path
 import pandas as pd
 
 from rfdetr_reproduction.diagnostics.hypothesis1 import (
+    _compute_monotone_progress,
     compute_hypo1_t90_table,
     plot_hypo1_convergence_proof,
 )
@@ -47,6 +48,16 @@ class TestDiagnosticsPlots(unittest.TestCase):
             saved = plot_hypo1_convergence_proof(df_h1, summary, out_png)
             self.assertTrue(saved.exists())
             self.assertGreater(saved.stat().st_size, 0)
+
+    def test_hypo1_monotone_envelope_never_exceeds_100_percent(self) -> None:
+        # Loss hits minimum 5.0 at epoch 8 then rebounds to 5.4 at epoch 20
+        losses = [10.0, 8.0, 6.0, 5.2, 5.0, 5.1, 5.4]
+        prog, l_min, total_drop = _compute_monotone_progress(losses)
+        self.assertAlmostEqual(l_min, 5.0)
+        self.assertAlmostEqual(total_drop, 5.0)
+        self.assertTrue((prog >= 0.0).all() and (prog <= 1.0).all())
+        self.assertTrue((prog[1:] >= prog[:-1]).all())
+        self.assertAlmostEqual(float(prog[-1]), 1.0)
 
     def test_hypo2_grouped_bar_and_curves_headless(self) -> None:
         watch = ["big_A_640_p16_w2", "mid_512_p16_w2", "small_384_p16_w2", "tiny_320_p16_w2"]

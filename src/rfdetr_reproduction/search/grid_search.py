@@ -17,6 +17,7 @@ from rfdetr_reproduction.nas.adapter import RFDETRNASAdapter, build_official_rfd
 from rfdetr_reproduction.nas.search_space import (
     build_infer_search_space_8ps,
     build_representative_infer_configs,
+    build_train_search_space,
 )
 from rfdetr_reproduction.search.evaluation import benchmark_subnet_latency, evaluate_subnet_coco
 from rfdetr_reproduction.search.pareto import pareto_frontier, plot_pareto_frontier
@@ -38,6 +39,7 @@ def run_grid_search_experiment(
     checkpoint_path: Path | None = None,
     exp_tag: str | None = None,
     max_images: int | None = None,
+    skip_latency: bool = False,
     device_str: str | None = None,
     backup_manager: BackupManager | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -69,6 +71,12 @@ def run_grid_search_experiment(
         _, configs_to_eval, _ = build_infer_search_space_8ps(
             paper_config=paper_config,
             min_grid_size=int(nas_config["min_grid_size"]),
+        )
+    elif search_mode == "train_111":
+        _, configs_to_eval, _ = build_train_search_space(
+            paper_config=paper_config,
+            min_grid_size=int(nas_config["min_grid_size"]),
+            max_tokens=int(nas_config["train_max_tokens_l4"]),
         )
     else:
         configs_to_eval = build_representative_infer_configs(
@@ -107,15 +115,17 @@ def run_grid_search_experiment(
             "error": "",
         }
         try:
-            lat_stats = benchmark_subnet_latency(
-                ema_nas_model,
-                cfg,
-                device=device,
-                amp_dtype=amp_dtype,
-                warmup=int(grid_config["latency_warmup"]),
-                repeats=int(grid_config["latency_repeats"]),
-                buffer_sec=float(grid_config["latency_buffer_sec"]),
-            )
+            if not skip_latency:
+                lat_stats = benchmark_subnet_latency(
+                    ema_nas_model,
+                    cfg,
+                    device=device,
+                    amp_dtype=amp_dtype,
+                    warmup=int(grid_config["latency_warmup"]),
+                    repeats=int(grid_config["latency_repeats"]),
+                    buffer_sec=float(grid_config["latency_buffer_sec"]),
+                )
+                row.update(lat_stats)
             map_stats = evaluate_subnet_coco(
                 ema_nas_model,
                 cfg,
@@ -126,7 +136,6 @@ def run_grid_search_experiment(
                 max_images=eval_max_images,
                 score_thresh=float(grid_config["score_thresh"]),
             )
-            row.update(lat_stats)
             row.update(map_stats)
             row["valid"] = True
         except Exception as exc:
@@ -139,17 +148,22 @@ def run_grid_search_experiment(
         save_dataframe(pd.DataFrame(rows), results_csv)
 
     results_df = pd.read_csv(results_csv)
-    frontier_df = pareto_frontier(results_df, accuracy_col="map", latency_col="latency_median_ms")
-    save_dataframe(frontier_df, pareto_csv)
-    plot_pareto_frontier(results_df, frontier_df, pareto_png)
+    if not skip_latency and "latency_median_ms" in results_df.columns:
+        frontier_df = pareto_frontier(results_df, accuracy_col="map", latency_col="latency_median_ms")
+        save_dataframe(frontier_df, pareto_csv)
+        plot_pareto_frontier(results_df, frontier_df, pareto_png)
+        sync_list = [results_csv, pareto_csv, pareto_png]
+    else:
+        frontier_df = pd.DataFrame()
+        sync_list = [results_csv]
 
     logger.info(
         "Saved %d measurements -> %s | Found %d Pareto-optimal subnets -> %s",
         len(results_df),
         results_csv,
         len(frontier_df),
-        pareto_csv,
+        pareto_csv if len(frontier_df) else "(skipped latency)",
     )
     if backup_manager is not None:
-        backup_manager.sync_files([results_csv, pareto_csv, pareto_png], subdir="grid_search")
+        backup_manager.sync_files(sync_list, subdir="grid_search")
     return results_df, frontier_df

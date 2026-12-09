@@ -19,7 +19,7 @@ def parse_args() -> argparse.Namespace:
         "--sampling-strategy",
         type=str,
         default=NAS_CONFIG["sampling_strategy"],
-        choices=["uniform", "pruned_anchor", "sandwich"],
+        choices=["uniform", "pruned_anchor", "sandwich", "pruned_anchor_warmup111"],
         help="NAS supernet sampling strategy (default: uniform).",
     )
     parser.add_argument(

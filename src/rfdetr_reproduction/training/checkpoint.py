@@ -124,11 +124,14 @@ def save_hypo1_state(
     optimizer: torch.optim.Optimizer,
     scaler: torch.amp.GradScaler | None,
     logs: list[dict[str, Any]],
+    ema_tracker: SupernetEMA | None = None,
 ) -> Path:
-    """Atomically save Hypothesis 1 training & probe state."""
+    """Atomically save Hypothesis 1 training & probe state (including EMA weights if enabled)."""
     payload = {
         "epoch": epoch,
         "model": model.state_dict(),
+        "ema_model": ema_tracker.ema.state_dict() if ema_tracker is not None else None,
+        "ema_updates": ema_tracker.updates if ema_tracker is not None else 0,
         "optimizer": optimizer.state_dict(),
         "scaler": scaler.state_dict() if (scaler is not None and scaler.is_enabled()) else None,
         "logs": logs,
@@ -142,10 +145,15 @@ def load_hypo1_state(
     model: nn.Module,
     optimizer: torch.optim.Optimizer,
     scaler: torch.amp.GradScaler | None = None,
+    ema_tracker: SupernetEMA | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
-    """Load Hypothesis 1 state and restore RNG for exact resume."""
+    """Load Hypothesis 1 state and restore EMA + RNG for exact resume."""
     st = torch.load(str(state_path), map_location="cpu", weights_only=False)
     model.load_state_dict(st["model"])
+    if ema_tracker is not None and st.get("ema_model") is not None:
+        ema_tracker.ema.load_state_dict(st["ema_model"])
+        if "ema_updates" in st:
+            ema_tracker.updates = int(st["ema_updates"])
     optimizer.load_state_dict(st["optimizer"])
     if scaler is not None and st.get("scaler") is not None and scaler.is_enabled():
         scaler.load_state_dict(st["scaler"])

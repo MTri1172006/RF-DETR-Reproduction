@@ -70,7 +70,7 @@ def evaluate_subnet_coco(
     device: torch.device,
     amp_dtype: torch.dtype,
     max_images: int | None = None,
-    score_thresh: float = 0.01,
+    score_thresh: float = 0.0,
 ) -> dict[str, float]:
     """Evaluate a subnet on a COCO-formatted split using `pycocotools.COCOeval`."""
     _, nested_tensor_from_list = get_nested_tensor_helpers()

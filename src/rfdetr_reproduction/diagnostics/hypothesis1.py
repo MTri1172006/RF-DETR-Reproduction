@@ -23,30 +23,49 @@ _EARLY_COLORS = ["#1d4ed8", "#0ea5e9", "#14b8a6", "#059669"]
 _LATE_COLORS = ["#dc2626", "#f97316", "#d97706", "#9333ea"]
 
 
+def _compute_monotone_progress(losses: np.ndarray, eps: float = 1e-6) -> tuple[np.ndarray, float, float]:
+    """Compute monotone lower-envelope progress P~(t) in [0, 1] using empirical minimum L_min.
+
+    L~(t) = min_{0 <= tau <= t} L(tau), L_min = min_t L(t)
+    P~(t) = (L(0) - L~(t)) / max(L(0) - L_min, eps)
+    """
+    losses_f = np.asarray(losses, dtype=float)
+    l_env = np.minimum.accumulate(losses_f)
+    l0 = float(losses_f[0])
+    l_min = float(l_env[-1])
+    total_drop = l0 - l_min
+    if total_drop > eps:
+        prog = (l0 - l_env) / total_drop
+    else:
+        prog = np.zeros_like(losses_f)
+    return prog, l_min, total_drop
+
+
 def compute_hypo1_t90_table(
     df: pd.DataFrame,
     probes: Sequence[tuple[str, Any]],
     total_epochs: int,
 ) -> pd.DataFrame:
-    """Compute T90 convergence epoch and second-half drop percentage for each probe subnet."""
+    """Compute T90 convergence epoch and second-half drop percentage using monotone lower envelope."""
     mid_ep = total_epochs // 2
     rows = []
     ep = df["epoch"].to_numpy()
     for name, _ in probes:
-        losses = df[name].to_numpy()
-        total_drop = losses[0] - losses[-1]
+        losses = df[name].to_numpy(dtype=float)
+        l_env = np.minimum.accumulate(losses)
+        prog, l_min, total_drop = _compute_monotone_progress(losses)
         if total_drop > 1e-6:
-            prog = (losses[0] - losses) / total_drop
             t90 = int(ep[np.argmax(prog >= 0.9)])
         else:
             t90 = np.nan
         i_mid = int(np.argmin(np.abs(ep - mid_ep)))
-        late_drop = losses[i_mid] - losses[-1]
+        late_drop = float(l_env[i_mid] - l_min)
         rows.append(
             {
                 "probe": name,
-                "L0": losses[0],
-                "L_end": losses[-1],
+                "L0": float(losses[0]),
+                "L_end": float(losses[-1]),
+                "L_min": l_min,
                 "total_drop": total_drop,
                 "T90_epoch": t90,
                 f"drop_ep{int(ep[i_mid])}_to_{int(ep[-1])}": late_drop,
@@ -106,9 +125,8 @@ def plot_hypo1_convergence_proof(
     for idx, (_, row) in enumerate(early_df.iterrows()):
         name = str(row["probe"])
         t90 = row["T90_epoch"]
-        l0, l_end = float(df_h1[name].iloc[0]), float(df_h1[name].iloc[-1])
-        denom = max(1e-6, l0 - l_end)
-        progress = 100.0 * (l0 - df_h1[name].to_numpy(dtype=float)) / denom
+        prog, _, _ = _compute_monotone_progress(df_h1[name].to_numpy(dtype=float))
+        progress = 100.0 * prog
         color = _EARLY_COLORS[idx % len(_EARLY_COLORS)]
         t90_str = f"T90=Ep {int(t90)}" if pd.notna(t90) else "T90=N/A"
         ax.plot(
@@ -129,9 +147,8 @@ def plot_hypo1_convergence_proof(
     for idx, (_, row) in enumerate(late_df.iterrows()):
         name = str(row["probe"])
         t90 = row["T90_epoch"]
-        l0, l_end = float(df_h1[name].iloc[0]), float(df_h1[name].iloc[-1])
-        denom = max(1e-6, l0 - l_end)
-        progress = 100.0 * (l0 - df_h1[name].to_numpy(dtype=float)) / denom
+        prog, _, _ = _compute_monotone_progress(df_h1[name].to_numpy(dtype=float))
+        progress = 100.0 * prog
         color = _LATE_COLORS[idx % len(_LATE_COLORS)]
         t90_str = f"T90=Ep {int(t90)}" if pd.notna(t90) else "T90=N/A"
         ax.plot(
@@ -241,7 +258,11 @@ def run_hypothesis1_experiment(
     from rfdetr_reproduction.nas.search_space import build_train_search_space
     from rfdetr_reproduction.training.checkpoint import load_hypo1_state, save_hypo1_state
     from rfdetr_reproduction.training.evaluator import evaluate_subnet_val_loss
-    from rfdetr_reproduction.training.train_utils import build_paper_optimizer, resolve_device_and_amp
+    from rfdetr_reproduction.training.train_utils import (
+        SupernetEMA,
+        build_paper_optimizer,
+        resolve_device_and_amp,
+    )
     from rfdetr_reproduction.training.trainer import train_one_nas_epoch
 
     paths.ensure_dirs()
@@ -289,6 +310,9 @@ def run_hypothesis1_experiment(
         pretrain = ensure_coco_pretrain_checkpoint(paths.coco_pretrain_path)
         load_coco_pretrain_into_supernet(h1_raw_model, pretrain)
 
+    # Create EMA deepcopy BEFORE wrapping h1_raw_model in RFDETRNASAdapter so no closure leaks
+    h1_ema = SupernetEMA(h1_raw_model, decay=float(paper_config["ema_decay"]))
+    h1_ema_adapter = RFDETRNASAdapter(h1_ema.ema, paper_config=paper_config).to(device)
     h1_adapter = RFDETRNASAdapter(h1_raw_model, paper_config=paper_config).to(device)
     h1_opt = build_paper_optimizer(
         h1_adapter,
@@ -306,7 +330,7 @@ def run_hypothesis1_experiment(
         row: dict[str, Any] = {"epoch": ep}
         for name, cfg in probes:
             row[name] = evaluate_subnet_val_loss(
-                h1_adapter,
+                h1_ema_adapter,
                 criterion,
                 cfg,
                 val_loader,
@@ -317,14 +341,14 @@ def run_hypothesis1_experiment(
         h1_logs.append(row)
         save_dataframe(pd.DataFrame(h1_logs), conv_csv)
         logger.info(
-            "[Hypo 1 | Epoch %02d] %s",
+            "[Hypo 1 EMA | Epoch %02d] %s",
             ep,
             " | ".join(f"{k}={v:.3f}" for k, v in row.items() if k != "epoch"),
         )
 
     if resume and paths.hypo1_state_path.exists():
         h1_start_ep, h1_logs = load_hypo1_state(
-            paths.hypo1_state_path, h1_adapter.model, h1_opt, h1_scaler
+            paths.hypo1_state_path, h1_adapter.model, h1_opt, h1_scaler, ema_tracker=h1_ema
         )
     else:
         log_probes(0)
@@ -343,7 +367,7 @@ def run_hypothesis1_experiment(
             grad_clip_norm=float(paper_config["grad_clip_norm"]),
             epoch_idx=ep,
             total_epochs=total_epochs,
-            ema_tracker=None,
+            ema_tracker=h1_ema,
         )
         if ep % eval_interval == 0 or ep == total_epochs:
             log_probes(ep)
@@ -355,6 +379,7 @@ def run_hypothesis1_experiment(
             optimizer=h1_opt,
             scaler=h1_scaler,
             logs=h1_logs,
+            ema_tracker=h1_ema,
         )
         if is_cuda:
             torch.cuda.empty_cache()

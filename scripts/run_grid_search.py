@@ -18,7 +18,7 @@ def parse_args() -> argparse.Namespace:
     add_path_args(parser)
     parser.add_argument(
         "--mode",
-        choices=["representative", "full"],
+        choices=["representative", "train_111", "full"],
         default=GRID_SEARCH_CONFIG["mode"],
     )
     parser.add_argument(
@@ -38,6 +38,11 @@ def parse_args() -> argparse.Namespace:
         help="Optional suffix for Grid Search & Pareto outputs (e.g., pab_nas, sandwich_nas).",
     )
     parser.add_argument("--max-images", type=int, default=None, help="Cap valid images (smoke test).")
+    parser.add_argument(
+        "--skip-latency",
+        action="store_true",
+        help="Skip per-subnet latency benchmarking (useful when merging unified latency_ref.csv).",
+    )
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--backup-backend", choices=["local", "hf", "wandb", "s3"], default="local")
     parser.add_argument("--backup-dest", type=str, default=None)
@@ -57,6 +62,7 @@ def main() -> None:
         checkpoint_path=args.ckpt,
         exp_tag=args.exp_tag,
         max_images=args.max_images,
+        skip_latency=args.skip_latency,
         device_str=args.device,
         backup_manager=backup,
     )

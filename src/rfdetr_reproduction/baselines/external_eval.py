@@ -276,6 +276,8 @@ def plot_zeroshot_comparison(
         "RF-DETR Sandwich NAS": "#d62728",
         "PAB-NAS": "#2ca02c",
         "RF-DETR PAB-NAS": "#2ca02c",
+        "PAB-NAS (Warmup111)": "#9467bd",
+        "RF-DETR PAB-NAS (Warmup111)": "#9467bd",
     }
 
     fig, axes = plt.subplots(1, 2, figsize=(13.5, 5.2))
@@ -371,6 +373,13 @@ def _resolve_rfdetr_ckpts(paths: ProjectPaths) -> dict[str, Path]:
             [
                 paths.nas_ckpt_dir / "nas_supernet_pab_nas_ema_only.pth",
                 paths.nas_ckpt_dir / "nas_supernet_pab_nas_latest.pth",
+            ],
+        ),
+        (
+            "PAB-NAS (Warmup111)",
+            [
+                paths.nas_ckpt_dir / "nas_supernet_pab_nas_warmup111_ema_only.pth",
+                paths.nas_ckpt_dir / "nas_supernet_pab_nas_warmup111_latest.pth",
             ],
         ),
     ]
