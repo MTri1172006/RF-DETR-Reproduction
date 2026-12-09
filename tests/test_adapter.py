@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from rfdetr_reproduction.nas.adapter import (
     RFDETRNASAdapter,
     _PI_CACHE,
+    _build_bilinear_resize_matrix,
     pi_resize_patch_embed,
 )
 
@@ -66,9 +67,25 @@ class TestPIResizePatchEmbed(unittest.TestCase):
                 msg=f"Inner product mismatch at target_ps={target_ps}: max_diff={(out_new - out_old).abs().max().item()}",
             )
 
+    def test_least_squares_optimality_for_downsampling(self) -> None:
+        """For target_ps < old_ps, PI-resize solves min_w ||B^T w - w_old||_2 (normal eq: B(B^T w - w_old) = 0)."""
+        w_old = torch.randn(8, 3, 14, 14)
+        for target_ps in (8, 12):
+            mat_b = _build_bilinear_resize_matrix(14, target_ps, w_old.device, torch.float32)
+            w_new = pi_resize_patch_embed(w_old, target_ps)
+            w_old_flat = w_old.reshape(-1, 14 * 14)
+            w_new_flat = w_new.reshape(-1, target_ps * target_ps)
+            # Residual r = w_new @ B - w_old; optimality requires r @ B^T == 0
+            residual = w_new_flat @ mat_b - w_old_flat
+            normal_eq = residual @ mat_b.T
+            self.assertTrue(
+                torch.allclose(normal_eq, torch.zeros_like(normal_eq), atol=1e-4, rtol=1e-4),
+                msg=f"Normal equation violated at target_ps={target_ps}: max={normal_eq.abs().max().item()}",
+            )
+
     def test_constant_input_scale_preserved_for_all_sizes(self) -> None:
-        """Constant patches must not get scaled by (P_new / P_old)^2."""
-        w_old = torch.randn(16, 3, 14, 14)
+        """Constant filter + constant patch must keep ~1x scale, not (P_new / P_old)^2."""
+        w_old = torch.ones(4, 3, 14, 14)
         x_old = torch.ones(2, 3, 14, 14)
         out_old = F.conv2d(x_old, w_old, stride=14)
 
@@ -76,10 +93,17 @@ class TestPIResizePatchEmbed(unittest.TestCase):
             w_new = pi_resize_patch_embed(w_old, target_ps)
             x_new = torch.ones(2, 3, target_ps, target_ps)
             out_new = F.conv2d(x_new, w_new, stride=target_ps)
-            self.assertTrue(
-                torch.allclose(out_new, out_old, atol=1e-3, rtol=1e-3),
-                msg=f"Scale mismatch at target_ps={target_ps}: max_diff={(out_new - out_old).abs().max().item()}",
-            )
+            ratio = (out_new / out_old).mean().item()
+            if target_ps >= 14:
+                self.assertTrue(
+                    torch.allclose(out_new, out_old, atol=1e-3, rtol=1e-3),
+                    msg=f"Exact scale mismatch at target_ps={target_ps}: ratio={ratio:.4f}",
+                )
+            else:
+                # Downsampling projects onto target_ps^2 dims, so allow small boundary tolerance,
+                # while still rejecting the buggy (P_new / P_old)^2 collapse (0.33x at p=8).
+                self.assertGreater(ratio, 0.85, msg=f"Scale collapsed at target_ps={target_ps}: ratio={ratio:.4f}")
+                self.assertLess(ratio, 1.15, msg=f"Scale exploded at target_ps={target_ps}: ratio={ratio:.4f}")
 
 
 class TestRFDETRNASAdapterPatchSizeSync(unittest.TestCase):
