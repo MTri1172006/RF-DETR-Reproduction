@@ -121,51 +121,47 @@ def plot_hypo1_convergence_proof(
             label=f"Late T90 Zone (Ep {int(late_t90s.min())}–{int(late_t90s.max())})",
         )
 
-    # Plot Early-Converging half (cool palette, solid lines)
+    # Plot Early-Converging half (cool palette, solid lines) using actual Validation Loss
     for idx, (_, row) in enumerate(early_df.iterrows()):
         name = str(row["probe"])
         t90 = row["T90_epoch"]
-        prog, _, _ = _compute_monotone_progress(df_h1[name].to_numpy(dtype=float))
-        progress = 100.0 * prog
+        losses = df_h1[name].to_numpy(dtype=float)
         color = _EARLY_COLORS[idx % len(_EARLY_COLORS)]
         t90_str = f"T90=Ep {int(t90)}" if pd.notna(t90) else "T90=N/A"
         ax.plot(
             epochs,
-            progress,
+            losses,
             color=color,
             linestyle="-",
             linewidth=2.4,
             marker="o",
             markersize=5.5,
-            label=f"[Early] {name} ({t90_str})",
+            label=f"[Early] {name} ({t90_str}, L_end={losses[-1]:.2f})",
         )
         if pd.notna(t90):
             i_t90 = int(np.argmin(np.abs(epochs - float(t90))))
-            ax.scatter([epochs[i_t90]], [progress[i_t90]], color=color, marker="D", s=65, zorder=5, edgecolor="white")
+            ax.scatter([epochs[i_t90]], [losses[i_t90]], color=color, marker="D", s=70, zorder=5, edgecolor="white")
 
-    # Plot Late-Converging half (warm palette, dashed lines)
+    # Plot Late-Converging half (warm palette, dashed lines) using actual Validation Loss
     for idx, (_, row) in enumerate(late_df.iterrows()):
         name = str(row["probe"])
         t90 = row["T90_epoch"]
-        prog, _, _ = _compute_monotone_progress(df_h1[name].to_numpy(dtype=float))
-        progress = 100.0 * prog
+        losses = df_h1[name].to_numpy(dtype=float)
         color = _LATE_COLORS[idx % len(_LATE_COLORS)]
         t90_str = f"T90=Ep {int(t90)}" if pd.notna(t90) else "T90=N/A"
         ax.plot(
             epochs,
-            progress,
+            losses,
             color=color,
             linestyle="--",
             linewidth=2.4,
             marker="s",
             markersize=5.5,
-            label=f"[Late]  {name} ({t90_str})",
+            label=f"[Late]  {name} ({t90_str}, L_end={losses[-1]:.2f})",
         )
         if pd.notna(t90):
             i_t90 = int(np.argmin(np.abs(epochs - float(t90))))
-            ax.scatter([epochs[i_t90]], [progress[i_t90]], color=color, marker="D", s=65, zorder=5, edgecolor="white")
-
-    ax.axhline(90.0, color="#111827", linestyle=":", linewidth=1.6, alpha=0.85, label="90% Convergence Threshold (T90)")
+            ax.scatter([epochs[i_t90]], [losses[i_t90]], color=color, marker="D", s=70, zorder=5, edgecolor="white")
 
     # Summary callout box comparing mean T90 between the two halves
     if len(early_t90s) and len(late_t90s):
@@ -178,28 +174,28 @@ def plot_hypo1_convergence_proof(
         )
         ax.text(
             0.98,
-            0.05,
+            0.96,
             callout,
             transform=ax.transAxes,
             ha="right",
-            va="bottom",
+            va="top",
             fontsize=9.2,
             fontweight="bold",
             bbox={"boxstyle": "round,pad=0.45", "facecolor": "#f9fafb", "edgecolor": "#9ca3af", "alpha": 0.94},
         )
 
     ax.set_title(
-        f"Hypothesis 1: Early-Converging ({len(early_df)}) vs Late-Converging ({len(late_df)}) Subnets",
+        f"Hypothesis 1: Validation Loss Curves — Early ({len(early_df)}) vs Late ({len(late_df)}) Subnets",
         fontsize=12.5,
         fontweight="bold",
         pad=10,
     )
     ax.set_xlabel("Training Epoch", fontsize=10.5)
-    ax.set_ylabel("Normalized Convergence Progress (% of Total Loss Drop)", fontsize=10.5)
-    ax.set_ylim(-5.0, 108.0)
+    ax.set_ylabel("Validation Loss (EMA Weights)", fontsize=10.5)
+    ax.margins(y=0.08)
     ax.set_xticks(epochs)
     ax.grid(True, linestyle="--", alpha=0.35)
-    ax.legend(loc="lower right", bbox_to_anchor=(0.98, 0.24), fontsize=8.3, framealpha=0.92, ncol=1)
+    ax.legend(loc="upper right", bbox_to_anchor=(0.98, 0.77), fontsize=8.1, framealpha=0.92, ncol=1)
 
     return save_figure(fig, out_path, dpi=220)
 
