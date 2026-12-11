@@ -98,72 +98,81 @@ def plot_hypo1_convergence_proof(
     late_df = summary.iloc[half:]
 
     epochs = df_h1["epoch"].to_numpy(dtype=float)
+    zoom_mask = epochs > epochs[0] if len(epochs) > 1 else np.ones_like(epochs, dtype=bool)
+    zoom_epochs = epochs[zoom_mask]
 
-    fig, ax = plt.subplots(figsize=(10.5, 5.8))
+    fig, (ax_full, ax_zoom) = plt.subplots(
+        1,
+        2,
+        figsize=(14.5, 5.6),
+        gridspec_kw={"width_ratios": [1.0, 1.25]},
+    )
 
-    # Shaded convergence zones for Early vs Late T90 spans
+    # Shaded convergence zones for Early vs Late T90 spans (on both panels)
     early_t90s = early_df["T90_epoch"].dropna().to_numpy(dtype=float)
     late_t90s = late_df["T90_epoch"].dropna().to_numpy(dtype=float)
-    if len(early_t90s):
-        ax.axvspan(
-            max(0.0, float(early_t90s.min()) - 0.4),
-            float(early_t90s.max()) + 0.4,
-            color="#3b82f6",
-            alpha=0.10,
-            label=f"Early T90 Zone (Ep {int(early_t90s.min())}–{int(early_t90s.max())})",
-        )
-    if len(late_t90s):
-        ax.axvspan(
-            max(0.0, float(late_t90s.min()) - 0.4),
-            float(late_t90s.max()) + 0.4,
-            color="#ef4444",
-            alpha=0.10,
-            label=f"Late T90 Zone (Ep {int(late_t90s.min())}–{int(late_t90s.max())})",
-        )
+    for ax in (ax_full, ax_zoom):
+        if len(early_t90s):
+            ax.axvspan(
+                max(0.0, float(early_t90s.min()) - 0.35),
+                float(early_t90s.max()) + 0.35,
+                color="#3b82f6",
+                alpha=0.10,
+                label=f"Early T90 Zone (Ep {int(early_t90s.min())}–{int(early_t90s.max())})" if ax is ax_full else None,
+            )
+        if len(late_t90s):
+            ax.axvspan(
+                max(0.0, float(late_t90s.min()) - 0.35),
+                float(late_t90s.max()) + 0.35,
+                color="#ef4444",
+                alpha=0.10,
+                label=f"Late T90 Zone (Ep {int(late_t90s.min())}–{int(late_t90s.max())})" if ax is ax_full else None,
+            )
 
-    # Plot Early-Converging half (cool palette, solid lines) using actual Validation Loss
-    for idx, (_, row) in enumerate(early_df.iterrows()):
-        name = str(row["probe"])
-        t90 = row["T90_epoch"]
-        losses = df_h1[name].to_numpy(dtype=float)
-        color = _EARLY_COLORS[idx % len(_EARLY_COLORS)]
-        t90_str = f"T90=Ep {int(t90)}" if pd.notna(t90) else "T90=N/A"
-        ax.plot(
-            epochs,
-            losses,
-            color=color,
-            linestyle="-",
-            linewidth=2.4,
-            marker="o",
-            markersize=5.5,
-            label=f"[Early] {name} ({t90_str}, L_end={losses[-1]:.2f})",
-        )
-        if pd.notna(t90):
-            i_t90 = int(np.argmin(np.abs(epochs - float(t90))))
-            ax.scatter([epochs[i_t90]], [losses[i_t90]], color=color, marker="D", s=70, zorder=5, edgecolor="white")
+    def _plot_group(group_df: pd.DataFrame, colors: list[str], linestyle: str, marker: str, tag: str) -> None:
+        for idx, (_, row) in enumerate(group_df.iterrows()):
+            name = str(row["probe"])
+            t90 = row["T90_epoch"]
+            losses = df_h1[name].to_numpy(dtype=float)
+            z_losses = losses[zoom_mask]
+            delta_post = float(z_losses[-1] - z_losses[0]) if len(z_losses) > 1 else 0.0
+            color = colors[idx % len(colors)]
+            t90_str = f"T90=Ep {int(t90)}" if pd.notna(t90) else "T90=N/A"
+            label = f"[{tag}] {name} ({t90_str}, L_end={losses[-1]:.2f}, Δpost={delta_post:+.2f})"
 
-    # Plot Late-Converging half (warm palette, dashed lines) using actual Validation Loss
-    for idx, (_, row) in enumerate(late_df.iterrows()):
-        name = str(row["probe"])
-        t90 = row["T90_epoch"]
-        losses = df_h1[name].to_numpy(dtype=float)
-        color = _LATE_COLORS[idx % len(_LATE_COLORS)]
-        t90_str = f"T90=Ep {int(t90)}" if pd.notna(t90) else "T90=N/A"
-        ax.plot(
-            epochs,
-            losses,
-            color=color,
-            linestyle="--",
-            linewidth=2.4,
-            marker="s",
-            markersize=5.5,
-            label=f"[Late]  {name} ({t90_str}, L_end={losses[-1]:.2f})",
-        )
-        if pd.notna(t90):
-            i_t90 = int(np.argmin(np.abs(epochs - float(t90))))
-            ax.scatter([epochs[i_t90]], [losses[i_t90]], color=color, marker="D", s=70, zorder=5, edgecolor="white")
+            ax_full.plot(
+                epochs,
+                losses,
+                color=color,
+                linestyle=linestyle,
+                linewidth=2.2,
+                marker=marker,
+                markersize=5.0,
+                label=label,
+            )
+            ax_zoom.plot(
+                zoom_epochs,
+                z_losses,
+                color=color,
+                linestyle=linestyle,
+                linewidth=2.4,
+                marker=marker,
+                markersize=5.5,
+            )
+            if pd.notna(t90):
+                i_t90 = int(np.argmin(np.abs(epochs - float(t90))))
+                ax_full.scatter(
+                    [epochs[i_t90]], [losses[i_t90]], color=color, marker="D", s=65, zorder=5, edgecolor="white"
+                )
+                if zoom_mask[i_t90]:
+                    ax_zoom.scatter(
+                        [epochs[i_t90]], [losses[i_t90]], color=color, marker="D", s=70, zorder=5, edgecolor="white"
+                    )
 
-    # Summary callout box comparing mean T90 between the two halves
+    _plot_group(early_df, _EARLY_COLORS, linestyle="-", marker="o", tag="Early")
+    _plot_group(late_df, _LATE_COLORS, linestyle="--", marker="s", tag="Late")
+
+    # Summary callout box on the full-range panel
     if len(early_t90s) and len(late_t90s):
         mean_early = float(np.mean(early_t90s))
         mean_late = float(np.mean(late_t90s))
@@ -172,30 +181,58 @@ def plot_hypo1_convergence_proof(
             f"Late Group  ({len(late_df)}/{n_total}): Mean T90 = Ep {mean_late:.1f}\n"
             f"Convergence Gap: +{mean_late - mean_early:.1f} epochs"
         )
-        ax.text(
-            0.98,
+        ax_full.text(
+            0.97,
             0.96,
             callout,
-            transform=ax.transAxes,
+            transform=ax_full.transAxes,
             ha="right",
             va="top",
-            fontsize=9.2,
+            fontsize=8.8,
             fontweight="bold",
             bbox={"boxstyle": "round,pad=0.45", "facecolor": "#f9fafb", "edgecolor": "#9ca3af", "alpha": 0.94},
         )
 
-    ax.set_title(
-        f"Hypothesis 1: Validation Loss Curves — Early ({len(early_df)}) vs Late ({len(late_df)}) Subnets",
-        fontsize=12.5,
+    # Panel A: Full range (Ep 0..T)
+    ax_full.set_title("(A) Full Trajectory (Ep 0–20: COCO Warm-Start Drop)", fontsize=11.0, fontweight="bold")
+    ax_full.set_xlabel("Training Epoch", fontsize=10.0)
+    ax_full.set_ylabel("Validation Loss (EMA Weights)", fontsize=10.0)
+    ax_full.margins(y=0.08)
+    ax_full.set_xticks(epochs)
+    ax_full.grid(True, linestyle="--", alpha=0.35)
+
+    # Panel B: Zoomed Post-Warmup (Ep 2..T)
+    first_z = int(zoom_epochs[0]) if len(zoom_epochs) else 0
+    last_z = int(zoom_epochs[-1]) if len(zoom_epochs) else 0
+    ax_zoom.set_title(
+        f"(B) Zoomed Post-Warmup (Ep {first_z}–{last_z}: Stratification & Late Drift)",
+        fontsize=11.0,
         fontweight="bold",
-        pad=10,
     )
-    ax.set_xlabel("Training Epoch", fontsize=10.5)
-    ax.set_ylabel("Validation Loss (EMA Weights)", fontsize=10.5)
-    ax.margins(y=0.08)
-    ax.set_xticks(epochs)
-    ax.grid(True, linestyle="--", alpha=0.35)
-    ax.legend(loc="upper right", bbox_to_anchor=(0.98, 0.77), fontsize=8.1, framealpha=0.92, ncol=1)
+    ax_zoom.set_xlabel("Training Epoch", fontsize=10.0)
+    ax_zoom.set_ylabel("Validation Loss (EMA Weights)", fontsize=10.0)
+    ax_zoom.margins(y=0.10)
+    ax_zoom.set_xticks(zoom_epochs)
+    ax_zoom.set_xlim(float(zoom_epochs[0]) - 0.6, float(zoom_epochs[-1]) + 0.6)
+    ax_zoom.grid(True, linestyle="--", alpha=0.35)
+
+    # Single shared legend below both panels so curves are completely unobstructed
+    handles, labels = ax_full.get_legend_handles_labels()
+    fig.legend(
+        handles,
+        labels,
+        loc="lower center",
+        bbox_to_anchor=(0.5, -0.14),
+        ncol=2,
+        fontsize=8.5,
+        framealpha=0.95,
+    )
+    fig.suptitle(
+        f"Hypothesis 1: Validation Loss Curves — Early ({len(early_df)}) vs Late ({len(late_df)}) Subnets",
+        fontsize=13.0,
+        fontweight="bold",
+        y=1.01,
+    )
 
     return save_figure(fig, out_path, dpi=220)
 
